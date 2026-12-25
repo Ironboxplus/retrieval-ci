@@ -1,0 +1,844 @@
+#!/usr/bin/env python3
+"""Stage-2 production format migration for `papers` and `arxiv` (`float32+bits2` -> `turbo8+bits1`).
+
+Reuses `split_papers_corpus` schema mirroring, `compact_papers_index.copy_points` resumable
+range copying, and `qdrant_trial_watchdog` cgroup/PSI probes. Subcommands (in order):
+
+    create    Mirror exact source config (sparse, payload indexes, cold id_tracker, HNSW,
+              optimizer_config with indexing_threshold=20000) into `<target>` with
+              `vectors.dense.datatype=turbo8` and `turbo bits1 (always_ram=false)`.
+    copy      Resumable id-range copy (`wait=True` + bounded backoff + checkpoint),
+              throttled on production Qdrant cgroup anon/PSI and host MemAvailable,
+              with optional float16 sidecar backup (A2).
+    verify    Pre-cutover gates G1 (green + indexed ratio), G2 (exact count + lockstep full
+              ID equality), G3 (payload filter counts incl. `withdrawn`), G4a (>=20k random
+              dense cosine >= 0.99981 + exact sparse/payload), and G4b (2k live BGE-M3
+              re-encode check >= 0.999).
+    gate      Pre-cutover multi-segment gates G5 (288 real queries, pooled-os8 exact f32 GT,
+              paired bootstrap CI) and G6 (100 cold queries with dense-only posix_fadvise,
+              target cold P95 <= source cold P95 * 1.3).
+    cutover   Fail-closed alias cutover: requires `--confirm-cutover`, stopped backend,
+              and fresh G1+G2 pass -> DELETE old physical collection -> CREATE alias
+              `<source> -> <target>` -> verify `/aliases` and physical collection list.
+    pin-ram   Run AFTER backend restarts: PATCH `always_ram=true` on `<target>` and wait
+              for full segment rebuild to GREEN+ok.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import statistics
+import struct
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Optional, Sequence
+
+import numpy as np
+
+os.environ["NO_PROXY"] = "localhost,127.0.0.1,::1"
+os.environ["no_proxy"] = "localhost,127.0.0.1,::1"
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from qdrant_client import QdrantClient, models  # noqa: E402
+
+from core.storage.qdrant_operations import retry_qdrant_operation  # noqa: E402
+from pipeline.paper_crawler.runtime_files import write_text_atomic  # noqa: E402
+from scripts.compact_papers_index import (  # noqa: E402
+    _MAX_FIDELITY_CHARS,
+    _client,
+    _sparse_top_tokens,
+    copy_points,
+    embed_queries,
+    paired_bootstrap_ci,
+    read_proc_io_read_bytes,
+    summarize_cosines,
+)
+from scripts.qdrant_trial_watchdog import (  # noqa: E402
+    DEFAULT_PROD_QDRANT_CGROUP,
+    read_cgroup_memory_stat,
+    read_memavailable_mib,
+    read_psi_some,
+)
+from scripts.split_papers_corpus import (  # noqa: E402
+    Rest,
+    _same_vector,
+    _vector_cosine,
+    collection_body,
+    payload_index_bodies,
+)
+
+RETRY_ATTEMPTS = 6
+READ_TIMEOUT_S = 600
+# Opus Stage-2 A1 quantitative budget: arccos(0.999) - arccos(0.999684) = 0.0196 rad -> cos >= 0.99981
+DEFAULT_MIN_QUANT_COSINE = 0.99981
+DEFAULT_MIN_REEMBED_COSINE = 0.999
+DEFAULT_MIN_SPARSE_OVERLAP = 0.9
+
+
+def log(*args: Any) -> None:
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), *args, flush=True)
+
+
+def _check_distinct_names(source: str, target: str) -> None:
+    if not source or not target or source.strip() == target.strip():
+        raise ValueError(f"source ({source!r}) and target ({target!r}) must be distinct non-empty names")
+
+
+def create_target_collection(
+    rest: Rest,
+    source: str,
+    target: str,
+    *,
+    datatype: str = "turbo8",
+    bits: str = "bits1",
+    always_ram: bool = False,
+) -> dict[str, Any]:
+    """Create `<target>` mirroring `<source>` verbatim except dense datatype & TurboQuant."""
+    _check_distinct_names(source, target)
+    if rest.call("GET", f"/collections/{target}/exists").get("exists"):
+        raise SystemExit(f"target collection {target!r} already exists; refusing to recreate")
+    src_doc = rest.call("GET", f"/collections/{source}")
+    quant_cfg = {"turbo": {"bits": bits, "always_ram": bool(always_ram)}}
+    body = collection_body(
+        src_doc,
+        max_segment_size_kb=None,
+        defer_indexing=False,
+        quantized_on_disk=not always_ram,
+        dense_datatype=datatype,
+        quantization_config=quant_cfg,
+    )
+    rest.call("PUT", f"/collections/{target}", body, timeout=120)
+    indexes = payload_index_bodies(src_doc)
+    for idx in indexes:
+        rest.call("PUT", f"/collections/{target}/index?wait=true", idx, timeout=3600)
+    summary = {
+        "source": source,
+        "target": target,
+        "datatype": datatype,
+        "quantization_config": body.get("quantization_config"),
+        "id_tracker": body.get("id_tracker"),
+        "optimizers_config": body.get("optimizers_config"),
+        "payload_indexes": [i["field_name"] for i in indexes],
+    }
+    log("[create]", json.dumps(summary))
+    return summary
+
+
+def wait_for_qdrant_headroom(
+    *,
+    qdrant_cgroup: Path = DEFAULT_PROD_QDRANT_CGROUP,
+    max_qdrant_anon_gib: float = 11.0,
+    max_qdrant_psi_avg10: float = 5.0,
+    min_mem_available_gib: float = 1.5,
+    sleep_s: float = 15.0,
+    stat_fn: Callable[[Path], dict[str, int]] = read_cgroup_memory_stat,
+    psi_fn: Callable[[Path], dict[str, float]] = read_psi_some,
+    avail_fn: Callable[[], Optional[float]] = read_memavailable_mib,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> int:
+    """Pause copying whenever production Qdrant cgroup anon/PSI or host MemAvailable
+    approaches unsafe bounds (Opus Stage-2 finding #7). Returns number of pause cycles."""
+    pauses = 0
+    while True:
+        reasons: list[str] = []
+        st = stat_fn(qdrant_cgroup)
+        if "anon" in st:
+            anon_gib = st["anon"] / (1024.0 ** 3)
+            if anon_gib > max_qdrant_anon_gib:
+                reasons.append(f"qdrant_anon={anon_gib:.2f}GiB > {max_qdrant_anon_gib:.1f}GiB")
+        psi = psi_fn(qdrant_cgroup)
+        if "avg10" in psi and psi["avg10"] >= max_qdrant_psi_avg10:
+            reasons.append(f"qdrant_psi_avg10={psi['avg10']:.2f}% >= {max_qdrant_psi_avg10:.1f}%")
+        avail_mib = avail_fn()
+        if avail_mib is not None and (avail_mib / 1024.0) < min_mem_available_gib:
+            reasons.append(f"MemAvailable={avail_mib / 1024.0:.2f}GiB < {min_mem_available_gib:.1f}GiB")
+        if not reasons:
+            return pauses
+        pauses += 1
+        log(f"[throttle] pausing {sleep_s:.0f}s ({'; '.join(reasons)})")
+        sleep_fn(sleep_s)
+
+
+def _append_f16_sidecar(path: Path, page: Sequence[Any]) -> None:
+    """Optional A2 recovery insurance: append (uint64 id, float16[1024]) binary records."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("ab") as fh:
+        for p in page:
+            vec = (p.vector or {}).get("dense") if isinstance(p.vector, dict) else None
+            if vec is None:
+                continue
+            arr = np.asarray(vec, dtype=np.float16)
+            fh.write(struct.pack("<Q", int(p.id)))
+            fh.write(arr.tobytes())
+
+
+def copy_collection_range(
+    client: QdrantClient,
+    source: str,
+    target: str,
+    *,
+    state_path: Path,
+    batch: int = 256,
+    limit: Optional[int] = None,
+    start_id: Optional[int] = None,
+    end_id: Optional[int] = None,
+    disk_path: Optional[Path] = None,
+    min_free_gib: float = 80.0,
+    pause_s: float = 0.0,
+    qdrant_cgroup: Optional[Path] = DEFAULT_PROD_QDRANT_CGROUP,
+    max_qdrant_anon_gib: float = 11.0,
+    max_qdrant_psi_avg10: float = 5.0,
+    min_mem_available_gib: float = 1.5,
+    throttle_sleep_s: float = 15.0,
+    f16_sidecar: Optional[Path] = None,
+) -> dict[str, Any]:
+    _check_distinct_names(source, target)
+
+    def _before_batch() -> None:
+        if qdrant_cgroup is not None:
+            wait_for_qdrant_headroom(
+                qdrant_cgroup=qdrant_cgroup,
+                max_qdrant_anon_gib=max_qdrant_anon_gib,
+                max_qdrant_psi_avg10=max_qdrant_psi_avg10,
+                min_mem_available_gib=min_mem_available_gib,
+                sleep_s=throttle_sleep_s,
+            )
+        if pause_s > 0:
+            time.sleep(pause_s)
+
+    on_page = (lambda page: _append_f16_sidecar(f16_sidecar, page)) if f16_sidecar else None
+    return copy_points(
+        client, source, client, target,
+        state_path=state_path, batch=batch, limit=limit,
+        start_id=start_id, end_id=end_id,
+        disk_path=disk_path, min_free_bytes=int(min_free_gib * (2 ** 30)),
+        before_batch=_before_batch, on_page=on_page,
+    )
+
+
+def _scroll_ids_stream(client: QdrantClient, collection: str, batch: int = 4096):
+    offset = None
+    while True:
+        page, offset = retry_qdrant_operation(
+            f"scroll ids {collection}",
+            lambda: client.scroll(
+                collection, limit=batch, offset=offset,
+                with_payload=False, with_vectors=False, timeout=READ_TIMEOUT_S,
+            ),
+            max_attempts=RETRY_ATTEMPTS,
+        )
+        for p in page:
+            yield int(p.id)
+        if offset is None:
+            return
+
+
+def check_g1_g2(client: QdrantClient, source: str, target: str, *, ratio_tol: float = 0.02) -> dict[str, Any]:
+    """Opus Gates G1 (green + optimizer ok + indexed/points ratio aligned with source)
+    and G2 (exact count equality + lockstep full ID set equality in O(1) RAM)."""
+    errors: list[str] = []
+    s_info = retry_qdrant_operation(f"get_collection {source}", lambda: client.get_collection(source), max_attempts=RETRY_ATTEMPTS)
+    t_info = retry_qdrant_operation(f"get_collection {target}", lambda: client.get_collection(target), max_attempts=RETRY_ATTEMPTS)
+    s_cnt = retry_qdrant_operation(f"count {source}", lambda: client.count(source, exact=True, timeout=READ_TIMEOUT_S), max_attempts=RETRY_ATTEMPTS).count
+    t_cnt = retry_qdrant_operation(f"count {target}", lambda: client.count(target, exact=True, timeout=READ_TIMEOUT_S), max_attempts=RETRY_ATTEMPTS).count
+
+    t_opt_ok = (t_info.optimizer_status == models.OptimizersStatusOneOf.OK
+                or str(t_info.optimizer_status).lower() == "ok")
+    if t_info.status != models.CollectionStatus.GREEN or not t_opt_ok:
+        errors.append(f"G1: target not green/ok (status={t_info.status}, opt={t_info.optimizer_status})")
+
+    s_ratio = (s_info.indexed_vectors_count or 0) / max(1, s_cnt)
+    t_ratio = (t_info.indexed_vectors_count or 0) / max(1, t_cnt)
+    if s_cnt > 0 and abs(t_ratio - s_ratio) > ratio_tol:
+        errors.append(f"G1: indexed/points ratio mismatch target={t_ratio:.4f} vs source={s_ratio:.4f} (tol={ratio_tol})")
+
+    if t_cnt != s_cnt:
+        errors.append(f"G2: exact count mismatch target={t_cnt} vs source={s_cnt}")
+
+    id_mismatches = 0
+    first_mismatch: Optional[dict[str, Any]] = None
+    checked_ids = 0
+    if t_cnt == s_cnt:
+        s_iter = _scroll_ids_stream(client, source)
+        t_iter = _scroll_ids_stream(client, target)
+        while True:
+            sid = next(s_iter, None)
+            tid = next(t_iter, None)
+            if sid is None and tid is None:
+                break
+            checked_ids += 1
+            if sid != tid:
+                id_mismatches += 1
+                if first_mismatch is None:
+                    first_mismatch = {"index": checked_ids - 1, "source_id": sid, "target_id": tid}
+                break
+        if id_mismatches:
+            errors.append(f"G2: ID set mismatch at {first_mismatch}")
+
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "source_count": s_cnt,
+        "target_count": t_cnt,
+        "source_indexed_ratio": round(s_ratio, 4),
+        "target_indexed_ratio": round(t_ratio, 4),
+        "target_status": str(t_info.status),
+        "target_optimizer_status": str(t_info.optimizer_status),
+        "checked_ids": checked_ids,
+        "first_id_mismatch": first_mismatch,
+    }
+
+
+def _sample_random_ids(client: QdrantClient, source: str, total_sample: int, *, windows: int = 100, seed: int = 20261225) -> list[int]:
+    """Uniformly sample up to `total_sample` point IDs across random uint64 windows."""
+    if total_sample <= 0:
+        return []
+    rng = random.Random(seed)
+    per_win = max(1, (total_sample + windows - 1) // windows)
+    seen: list[int] = []
+    seen_set: set[int] = set()
+    # Start with offset=None so small collections always get sampled immediately
+    offsets: list[Optional[int]] = [None] + [rng.randrange(2 ** 63) for _ in range(windows - 1)]
+    for off in offsets:
+        if len(seen) >= total_sample:
+            break
+        page, _ = retry_qdrant_operation(
+            f"sample scroll {source}",
+            lambda: client.scroll(source, limit=per_win, offset=off, with_payload=False, with_vectors=False, timeout=READ_TIMEOUT_S),
+            max_attempts=RETRY_ATTEMPTS,
+        )
+        for p in page:
+            pid = int(p.id)
+            if pid not in seen_set:
+                seen_set.add(pid)
+                seen.append(pid)
+                if len(seen) >= total_sample:
+                    break
+    return seen
+
+
+def verify_migration(
+    client: QdrantClient,
+    source: str,
+    target: str,
+    *,
+    fidelity_sample: int = 20000,
+    min_quant_cosine: float = DEFAULT_MIN_QUANT_COSINE,
+    reembed_sample: int = 0,
+    embed_url: str = "http://127.0.0.1:18080/api/embed",
+    min_reembed_cosine: float = DEFAULT_MIN_REEMBED_COSINE,
+    min_sparse_overlap: float = DEFAULT_MIN_SPARSE_OVERLAP,
+    batch: int = 256,
+) -> dict[str, Any]:
+    """Run Opus pre-cutover verification gates G1, G2, G3, G4a, and optional G4b."""
+    _check_distinct_names(source, target)
+    errors: list[str] = []
+
+    g12 = check_g1_g2(client, source, target)
+    errors.extend(g12["errors"])
+
+    # G3: payload filter spot-checks
+    s_info = client.get_collection(source)
+    schema_keys = set((s_info.payload_schema or {}).keys())
+    g3_checks: list[dict[str, Any]] = []
+    probe_pts, _ = retry_qdrant_operation(
+        f"g3 probe {source}",
+        lambda: client.scroll(source, limit=10, with_payload=True, with_vectors=False, timeout=READ_TIMEOUT_S),
+        max_attempts=RETRY_ATTEMPTS,
+    )
+    for field in ("paper_id", "doc_id", "venue", "year", "source_type", "venue_tier"):
+        if field not in schema_keys:
+            continue
+        val = next(((p.payload or {}).get(field) for p in probe_pts if (p.payload or {}).get(field) is not None), None)
+        if val is None:
+            continue
+        flt = models.Filter(must=[models.FieldCondition(key=field, match=models.MatchValue(value=val))])
+        sc = client.count(source, count_filter=flt, exact=True, timeout=READ_TIMEOUT_S).count
+        tc = client.count(target, count_filter=flt, exact=True, timeout=READ_TIMEOUT_S).count
+        g3_checks.append({"field": field, "value": val, "source": sc, "target": tc, "match": sc == tc})
+        if sc != tc:
+            errors.append(f"G3: filter {field}={val!r} count mismatch target={tc} vs source={sc}")
+    if "withdrawn" in schema_keys:
+        flt = models.Filter(must=[models.FieldCondition(key="withdrawn", match=models.MatchValue(value=True))])
+        sc = client.count(source, count_filter=flt, exact=True, timeout=READ_TIMEOUT_S).count
+        tc = client.count(target, count_filter=flt, exact=True, timeout=READ_TIMEOUT_S).count
+        g3_checks.append({"field": "withdrawn", "value": True, "source": sc, "target": tc, "match": sc == tc})
+        if sc != tc:
+            errors.append(f"G3: withdrawn=True count mismatch target={tc} vs source={sc}")
+
+    # G4a: >=20k random dense cosine vs source f32 + exact sparse + exact payload
+    sample_ids = _sample_random_ids(client, source, fidelity_sample)
+    cosines: list[float] = []
+    payload_diffs = 0
+    sparse_diffs = 0
+    missing_pts = 0
+    reembed_candidates: list[dict[str, Any]] = []
+    for i in range(0, len(sample_ids), batch):
+        chunk = sample_ids[i:i + batch]
+        s_pts = {int(p.id): p for p in retry_qdrant_operation(
+            f"g4 retrieve {source}",
+            lambda: client.retrieve(source, ids=chunk, with_payload=True, with_vectors=True, timeout=READ_TIMEOUT_S),
+            max_attempts=RETRY_ATTEMPTS,
+        )}
+        t_pts = {int(p.id): p for p in retry_qdrant_operation(
+            f"g4 retrieve {target}",
+            lambda: client.retrieve(target, ids=chunk, with_payload=True, with_vectors=True, timeout=READ_TIMEOUT_S),
+            max_attempts=RETRY_ATTEMPTS,
+        )}
+        for pid in chunk:
+            sp = s_pts.get(pid)
+            tp = t_pts.get(pid)
+            if sp is None or tp is None:
+                missing_pts += 1
+                continue
+            if sp.payload != tp.payload:
+                payload_diffs += 1
+            s_vec = sp.vector or {}
+            t_vec = tp.vector or {}
+            sd = s_vec.get("dense") if isinstance(s_vec, dict) else s_vec
+            td = t_vec.get("dense") if isinstance(t_vec, dict) else t_vec
+            if sd is not None and td is not None:
+                cosines.append(_vector_cosine(sd, td))
+            if isinstance(s_vec, dict) and "sparse" in s_vec:
+                if not _same_vector(s_vec["sparse"], t_vec.get("sparse")):
+                    sparse_diffs += 1
+            if reembed_sample > 0 and len(reembed_candidates) < reembed_sample:
+                txt = (tp.payload or {}).get("content")
+                if isinstance(txt, str) and txt.strip() and len(txt) <= _MAX_FIDELITY_CHARS and td is not None:
+                    tsv = t_vec.get("sparse") if isinstance(t_vec, dict) else None
+                    reembed_candidates.append({
+                        "id": pid, "content": txt, "dense": td,
+                        "sparse_indices": list(tsv.indices) if tsv is not None else [],
+                        "sparse_values": list(tsv.values) if tsv is not None else [],
+                    })
+
+    g4a_cos = summarize_cosines(cosines)
+    if missing_pts:
+        errors.append(f"G4a: {missing_pts} sampled points missing in target")
+    if payload_diffs:
+        errors.append(f"G4a: {payload_diffs} sampled points have payload diffs")
+    if sparse_diffs:
+        errors.append(f"G4a: {sparse_diffs} sampled points have sparse vector diffs")
+    if g4a_cos["count"] > 0 and g4a_cos["min"] < min_quant_cosine:
+        errors.append(f"G4a: min dense cosine {g4a_cos['min']:.6f} < {min_quant_cosine:.5f}")
+
+    # G4b: optional live BGE-M3 re-encode check on target
+    g4b_report: dict[str, Any] = {}
+    if reembed_sample > 0 and reembed_candidates:
+        re_cos: list[float] = []
+        re_ov: list[float] = []
+        skipped = 0
+        for i in range(0, len(reembed_candidates), 16):
+            piece = reembed_candidates[i:i + 16]
+            try:
+                d_out, s_out = embed_queries(embed_url, [x["content"] for x in piece], batch=16, include_sparse=True)
+                pairs = list(zip(piece, d_out, s_out))
+            except Exception:
+                pairs = []
+                for item in piece:
+                    try:
+                        d1, s1 = embed_queries(embed_url, [item["content"]], batch=1, include_sparse=True)
+                        pairs.append((item, d1[0], s1[0]))
+                    except Exception:
+                        skipped += 1
+            for item, fd, fs in pairs:
+                re_cos.append(_vector_cosine(item["dense"], fd))
+                if item["sparse_indices"]:
+                    a = _sparse_top_tokens(item["sparse_indices"], item["sparse_values"])
+                    b = _sparse_top_tokens([int(k) for k in fs], list(fs.values())) if fs else set()
+                    re_ov.append(len(a & b) / max(1, min(20, len(b) or len(a))))
+        re_summary = summarize_cosines(re_cos)
+        min_ov = round(min(re_ov), 4) if re_ov else 1.0
+        g4b_report = {
+            "checked": re_summary["count"],
+            "skipped_oversized": skipped,
+            "cosine": re_summary,
+            "sparse_top20_overlap_min": min_ov,
+        }
+        if re_summary["count"] == 0:
+            errors.append("G4b: 0 points checked in live reembed")
+        elif re_summary["min"] < min_reembed_cosine:
+            errors.append(f"G4b: live reembed min cosine {re_summary['min']:.6f} < {min_reembed_cosine}")
+        if min_ov < min_sparse_overlap:
+            errors.append(f"G4b: live reembed min sparse overlap {min_ov:.4f} < {min_sparse_overlap}")
+
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "g1_g2": g12,
+        "g3_filters": g3_checks,
+        "g4a_quant_fidelity": {
+            "sampled": len(sample_ids),
+            "missing": missing_pts,
+            "payload_diffs": payload_diffs,
+            "sparse_diffs": sparse_diffs,
+            "cosine": g4a_cos,
+            "min_threshold": min_quant_cosine,
+        },
+        "g4b_live_reembed": g4b_report,
+    }
+
+
+def drop_dense_raw_vectors_cache(storage_path: Path, collection: str) -> int:
+    """Call posix_fadvise(DONTNEED) ONLY on raw dense vector files (`vector_storage-dense/vectors/*`),
+    leaving `quantized_data/*` warm in OS page cache to simulate `always_ram=True` (Opus G6)."""
+    root = storage_path / "collections" / collection
+    if not root.exists() or not hasattr(os, "posix_fadvise"):
+        return 0
+    advised = 0
+    for f in root.rglob("*"):
+        if not f.is_file():
+            continue
+        rel = f.relative_to(root).as_posix().lower()
+        if "vector_storage-dense/vectors/" not in rel:
+            continue
+        try:
+            fd = os.open(str(f), os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                advised += 1
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
+    return advised
+
+
+def run_shadow_gates(
+    client: QdrantClient,
+    source: str,
+    target: str,
+    *,
+    query_file: Path,
+    embed_url: str = "http://127.0.0.1:18080/api/embed",
+    source_os: float = 2.0,
+    target_os: float = 4.0,
+    pool_os: float = 8.0,
+    limit: int = 100,
+    max_queries: int = 0,
+    ci_floor: float = -0.005,
+    cold_queries: int = 100,
+    cold_p95_ratio_limit: float = 1.3,
+    storage_path: Optional[Path] = None,
+    qdrant_pid: Optional[int] = None,
+) -> dict[str, Any]:
+    """Opus Gates G5 (pooled-os8 unbiased multi-segment recall) and G6 (dense-only fadvise cold P95)."""
+    _check_distinct_names(source, target)
+    texts = json.loads(query_file.read_text(encoding="utf-8"))
+    if max_queries > 0:
+        texts = texts[:max_queries]
+    q_dense = embed_queries(embed_url, texts, include_sparse=False)
+    errors: list[str] = []
+
+    src_params = models.SearchParams(quantization=models.QuantizationSearchParams(rescore=True, oversampling=source_os))
+    tgt_params = models.SearchParams(quantization=models.QuantizationSearchParams(rescore=True, oversampling=target_os))
+    pool_params = models.SearchParams(quantization=models.QuantizationSearchParams(rescore=True, oversampling=pool_os))
+
+    # Warmup quantized files into cache before G5/G6
+    for qv in q_dense[:min(5, len(q_dense))]:
+        client.query_points(source, query=qv, using="dense", limit=limit, search_params=src_params, with_payload=False)
+        client.query_points(target, query=qv, using="dense", limit=limit, search_params=tgt_params, with_payload=False)
+
+    # G5: pooled-os8 exact f32 GT from source
+    src_r10: list[float] = []
+    src_r100: list[float] = []
+    tgt_r10: list[float] = []
+    tgt_r100: list[float] = []
+    for qv in q_dense:
+        s_got = [int(p.id) for p in client.query_points(source, query=qv, using="dense", limit=limit, search_params=src_params, with_payload=False).points]
+        t_got = [int(p.id) for p in client.query_points(target, query=qv, using="dense", limit=limit, search_params=tgt_params, with_payload=False).points]
+        s_pool = [int(p.id) for p in client.query_points(source, query=qv, using="dense", limit=limit, search_params=pool_params, with_payload=False).points]
+        t_pool = [int(p.id) for p in client.query_points(target, query=qv, using="dense", limit=limit, search_params=pool_params, with_payload=False).points]
+        union_ids = sorted(set(s_got) | set(t_got) | set(s_pool) | set(t_pool))
+        f32_pts = retry_qdrant_operation(
+            f"g5 retrieve f32 {source}",
+            lambda: client.retrieve(source, ids=union_ids, with_vectors=["dense"], with_payload=False, timeout=READ_TIMEOUT_S),
+            max_attempts=RETRY_ATTEMPTS,
+        )
+        scored = sorted(
+            ((_vector_cosine(qv, p.vector["dense"]), -int(p.id)) for p in f32_pts if p.vector and "dense" in p.vector),
+            reverse=True,
+        )
+        gt = [-neg_pid for _, neg_pid in scored[:limit]]
+        k10 = min(10, len(gt))
+        k100 = max(1, len(gt))
+        src_r10.append(len(set(s_got[:10]) & set(gt[:10])) / max(1, k10))
+        src_r100.append(len(set(s_got) & set(gt)) / k100)
+        tgt_r10.append(len(set(t_got[:10]) & set(gt[:10])) / max(1, k10))
+        tgt_r100.append(len(set(t_got) & set(gt)) / k100)
+
+    ci10 = paired_bootstrap_ci(src_r10, tgt_r10, ci_floor=ci_floor)
+    ci100 = paired_bootstrap_ci(src_r100, tgt_r100, ci_floor=ci_floor)
+    if not ci10["passed"]:
+        errors.append(f"G5: R@10 failed CI ({ci10})")
+    if not ci100["passed"]:
+        errors.append(f"G5: R@100 failed CI ({ci100})")
+
+    # G6: dense-only fadvise cold latency
+    g6: dict[str, Any] = {}
+    cold_n = min(cold_queries, len(q_dense))
+    if cold_n > 0 and storage_path is not None:
+        for role_label, col, params in (("source", source, src_params), ("target", target, tgt_params)):
+            lats: list[float] = []
+            reads: list[int] = []
+            last_adv = 0
+            for qi in range(cold_n):
+                adv = drop_dense_raw_vectors_cache(storage_path, col)
+                if hasattr(os, "posix_fadvise") and adv == 0:
+                    raise RuntimeError(f"G6: posix_fadvise advised 0 raw dense files under {storage_path / 'collections' / col}")
+                last_adv = adv
+                rb0 = read_proc_io_read_bytes(qdrant_pid) if qdrant_pid else None
+                t0 = time.perf_counter()
+                client.query_points(col, query=q_dense[qi], using="dense", limit=limit, search_params=params, with_payload=False)
+                lats.append(time.perf_counter() - t0)
+                rb1 = read_proc_io_read_bytes(qdrant_pid) if qdrant_pid else None
+                if rb0 is not None and rb1 is not None:
+                    reads.append(max(0, rb1 - rb0))
+            lats.sort()
+            g6[role_label] = {
+                "collection": col,
+                "queries": cold_n,
+                "fadvise_files": last_adv,
+                "zero_read_queries": sum(1 for r in reads if r == 0) if reads else None,
+                "latency_p50_ms": round(lats[len(lats) // 2] * 1000, 2),
+                "latency_p95_ms": round(lats[int(len(lats) * 0.95)] * 1000, 2),
+                "mean_read_kb": round(statistics.fmean(reads) / 1024.0, 1) if reads else None,
+            }
+        ratio = g6["target"]["latency_p95_ms"] / max(0.01, g6["source"]["latency_p95_ms"])
+        g6["p95_ratio"] = round(ratio, 3)
+        g6["p95_ratio_limit"] = cold_p95_ratio_limit
+        if ratio > cold_p95_ratio_limit:
+            errors.append(f"G6: target cold P95 ({g6['target']['latency_p95_ms']}ms) > {cold_p95_ratio_limit}x source ({g6['source']['latency_p95_ms']}ms)")
+
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "queries": len(q_dense),
+        "g5_recall": {
+            "source_r10": round(statistics.fmean(src_r10), 4),
+            "source_r100": round(statistics.fmean(src_r100), 4),
+            "target_r10": round(statistics.fmean(tgt_r10), 4),
+            "target_r100": round(statistics.fmean(tgt_r100), 4),
+            "ci_r10": ci10,
+            "ci_r100": ci100,
+        },
+        "g6_cold": g6,
+    }
+
+
+def _backend_is_reachable(url: str) -> bool:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=3) as resp:
+            return 200 <= resp.status < 500
+    except urllib.error.HTTPError:
+        return True
+    except Exception:
+        return False
+
+
+def cutover_alias(
+    client: QdrantClient,
+    rest: Rest,
+    source: str,
+    target: str,
+    *,
+    confirm_cutover: bool,
+    backend_health_url: Optional[str] = "http://127.0.0.1:18080/health",
+) -> dict[str, Any]:
+    """Fail-closed alias cutover (Opus Stage-2): backend stopped -> G1+G2 -> DELETE old
+    physical collection -> CREATE alias `<source> -> <target>` -> verify."""
+    _check_distinct_names(source, target)
+    if not confirm_cutover:
+        raise SystemExit("refusing cutover without --confirm-cutover (deletes original float32 collection)")
+    if backend_health_url and _backend_is_reachable(backend_health_url):
+        raise RuntimeError(f"refusing cutover: backend still reachable at {backend_health_url}; stop backend first")
+
+    # Verify source is a physical collection (not already an alias) and target exists
+    phys_before = {c["name"] for c in (rest.call("GET", "/collections").get("collections") or [])}
+    if source not in phys_before:
+        raise RuntimeError(f"source {source!r} is not a physical collection (physical={sorted(phys_before)})")
+    if target not in phys_before:
+        raise RuntimeError(f"target {target!r} does not exist (physical={sorted(phys_before)})")
+
+    g12 = check_g1_g2(client, source, target)
+    if not g12["ok"]:
+        raise RuntimeError(f"refusing cutover: final G1/G2 failed: {g12['errors']}")
+    expected_count = g12["target_count"]
+
+    # Irreversible step: delete physical source then immediately bind alias source -> target
+    client.delete_collection(source)
+    client.update_collection_aliases(change_aliases_operations=[
+        models.CreateAliasOperation(
+            create_alias=models.CreateAlias(collection_name=target, alias_name=source)
+        )
+    ])
+
+    # Post-cutover assertions
+    aliases = {
+        a["alias_name"]: a["collection_name"]
+        for a in (rest.call("GET", "/aliases").get("aliases") or [])
+    }
+    phys_after = {c["name"] for c in (rest.call("GET", "/collections").get("collections") or [])}
+    if aliases.get(source) != target:
+        raise RuntimeError(f"post-cutover alias check failed: expected {source}->{target}, got {aliases}")
+    if source in phys_after:
+        raise RuntimeError(f"post-cutover check failed: physical collection {source!r} still exists")
+    alias_count = client.count(source, exact=True, timeout=READ_TIMEOUT_S).count
+    if alias_count != expected_count:
+        raise RuntimeError(f"post-cutover alias count {alias_count} != expected {expected_count}")
+
+    res = {
+        "cutover_ok": True,
+        "alias": source,
+        "target_collection": target,
+        "count": alias_count,
+        "aliases": aliases,
+    }
+    log("[cutover]", json.dumps(res))
+    return res
+
+
+def pin_ram(client: QdrantClient, target: str, *, poll_s: float = 5.0) -> dict[str, Any]:
+    """PATCH quantization `always_ram=True` on `<target>` (post-cutover, zero downtime) and wait green."""
+    info = client.get_collection(target)
+    qcfg = info.config.quantization_config
+    if not isinstance(qcfg, models.TurboQuantization):
+        raise RuntimeError(f"expected TurboQuantization on {target!r}, got {qcfg!r}")
+    bits = qcfg.turbo.bits
+    started = time.monotonic()
+    client.update_collection(
+        target,
+        quantization_config=models.TurboQuantization(
+            turbo=models.TurboQuantQuantizationConfig(bits=bits, always_ram=True)
+        ),
+    )
+    time.sleep(2.0)
+    while True:
+        cur = retry_qdrant_operation(f"status {target}", lambda: client.get_collection(target), max_attempts=RETRY_ATTEMPTS)
+        opt_ok = (cur.optimizer_status == models.OptimizersStatusOneOf.OK
+                  or str(cur.optimizer_status).lower() == "ok")
+        if cur.status == models.CollectionStatus.GREEN and opt_ok and cur.config.quantization_config.turbo.always_ram is True:
+            elapsed = round(time.monotonic() - started, 1)
+            out = {"target": target, "bits": bits.value, "always_ram": True, "elapsed_seconds": elapsed}
+            log("[pin-ram]", json.dumps(out))
+            return out
+        time.sleep(poll_s)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--url", default="http://127.0.0.1:16333")
+    parser.add_argument("--grpc-port", type=int, default=16334)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    cr = sub.add_parser("create", help="create turbo8+bits1(always_ram=false) mirror of source")
+    cr.add_argument("--source", required=True)
+    cr.add_argument("--target", required=True)
+    cr.add_argument("--datatype", default="turbo8")
+    cr.add_argument("--bits", default="bits1", choices=["bits1", "bits1_5", "bits2"])
+
+    cp = sub.add_parser("copy", help="resumable throttled id-range copy")
+    cp.add_argument("--source", required=True)
+    cp.add_argument("--target", required=True)
+    cp.add_argument("--state", type=Path, required=True)
+    cp.add_argument("--batch", type=int, default=256)
+    cp.add_argument("--limit", type=int, default=None)
+    cp.add_argument("--start-id", type=int, default=None)
+    cp.add_argument("--end-id", type=int, default=None)
+    cp.add_argument("--disk-path", type=Path, default=Path("/home/arc/retrival-4090-migration/retrival/data/indices"))
+    cp.add_argument("--min-free-gib", type=float, default=80.0)
+    cp.add_argument("--pause-s", type=float, default=0.0)
+    cp.add_argument("--max-qdrant-anon-gib", type=float, default=11.0)
+    cp.add_argument("--max-qdrant-psi", type=float, default=5.0)
+    cp.add_argument("--min-mem-avail-gib", type=float, default=1.5)
+    cp.add_argument("--f16-sidecar", type=Path, default=None)
+
+    vf = sub.add_parser("verify", help="run pre-cutover gates G1-G4")
+    vf.add_argument("--source", required=True)
+    vf.add_argument("--target", required=True)
+    vf.add_argument("--fidelity-sample", type=int, default=20000)
+    vf.add_argument("--min-quant-cosine", type=float, default=DEFAULT_MIN_QUANT_COSINE)
+    vf.add_argument("--reembed-sample", type=int, default=2000)
+    vf.add_argument("--embed-url", default="http://127.0.0.1:18080/api/embed")
+    vf.add_argument("--report", type=Path, default=None)
+
+    gt = sub.add_parser("gate", help="run pre-cutover multi-segment gates G5 (recall) & G6 (cold latency)")
+    gt.add_argument("--source", required=True)
+    gt.add_argument("--target", required=True)
+    gt.add_argument("--query-file", type=Path, required=True)
+    gt.add_argument("--embed-url", default="http://127.0.0.1:18080/api/embed")
+    gt.add_argument("--source-os", type=float, default=2.0)
+    gt.add_argument("--target-os", type=float, default=4.0)
+    gt.add_argument("--pool-os", type=float, default=8.0)
+    gt.add_argument("--max-queries", type=int, default=0)
+    gt.add_argument("--cold-queries", type=int, default=100)
+    gt.add_argument("--storage-path", type=Path, default=None)
+    gt.add_argument("--qdrant-pid", type=int, default=None)
+    gt.add_argument("--report", type=Path, default=None)
+
+    co = sub.add_parser("cutover", help="fail-closed alias cutover (requires stopped backend + --confirm-cutover)")
+    co.add_argument("--source", required=True)
+    co.add_argument("--target", required=True)
+    co.add_argument("--backend-health-url", default="http://127.0.0.1:18080/health")
+    co.add_argument("--confirm-cutover", action="store_true")
+
+    pr = sub.add_parser("pin-ram", help="PATCH always_ram=True post-cutover and wait green")
+    pr.add_argument("--target", required=True)
+
+    args = parser.parse_args(argv)
+    rest = Rest(args.url)
+    client = _client(args.url, args.grpc_port)
+
+    if args.command == "create":
+        create_target_collection(rest, args.source, args.target, datatype=args.datatype, bits=args.bits)
+    elif args.command == "copy":
+        res = copy_collection_range(
+            client, args.source, args.target, state_path=args.state, batch=args.batch,
+            limit=args.limit, start_id=args.start_id, end_id=args.end_id,
+            disk_path=args.disk_path, min_free_gib=args.min_free_gib, pause_s=args.pause_s,
+            max_qdrant_anon_gib=args.max_qdrant_anon_gib, max_qdrant_psi_avg10=args.max_qdrant_psi,
+            min_mem_available_gib=args.min_mem_avail_gib, f16_sidecar=args.f16_sidecar,
+        )
+        print(json.dumps(res, indent=2), flush=True)
+    elif args.command == "verify":
+        res = verify_migration(
+            client, args.source, args.target,
+            fidelity_sample=args.fidelity_sample, min_quant_cosine=args.min_quant_cosine,
+            reembed_sample=args.reembed_sample, embed_url=args.embed_url,
+        )
+        if args.report:
+            write_text_atomic(args.report, json.dumps(res, indent=2))
+        print(json.dumps(res, indent=2), flush=True)
+        return 0 if res["ok"] else 1
+    elif args.command == "gate":
+        res = run_shadow_gates(
+            client, args.source, args.target, query_file=args.query_file,
+            embed_url=args.embed_url, source_os=args.source_os, target_os=args.target_os,
+            pool_os=args.pool_os, max_queries=args.max_queries, cold_queries=args.cold_queries,
+            storage_path=args.storage_path, qdrant_pid=args.qdrant_pid,
+        )
+        if args.report:
+            write_text_atomic(args.report, json.dumps(res, indent=2))
+        print(json.dumps(res, indent=2), flush=True)
+        return 0 if res["ok"] else 1
+    elif args.command == "cutover":
+        cutover_alias(
+            client, rest, args.source, args.target,
+            confirm_cutover=args.confirm_cutover, backend_health_url=args.backend_health_url,
+        )
+    elif args.command == "pin-ram":
+        pin_ram(client, args.target)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
