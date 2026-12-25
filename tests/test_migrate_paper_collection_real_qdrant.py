@@ -1,0 +1,427 @@
+"""Real-Qdrant v1.21.0 tests for Stage-2 paper collection format migration
+(`scripts/migrate_paper_collection_format.py`) and full alias compatibility matrix.
+
+Covers every Opus, Neon, and Helium Stage-2 requirement:
+- Config mirroring (`id_tracker=cold` server readback, sparse `on_disk=True`, payload indexes
+  incl. `withdrawn`, `indexing_threshold`, `dense.datatype=turbo8`, `turbo bits1`, `always_ram=False`).
+- Resumable 3-range disjoint ID copy + fail-closed Qdrant cgroup headroom throttling + per-range f16 sidecar.
+- Gates G1-G4a (`verify_migration` hits full requested sample floor on 60-bit/53-bit IDs, verifies
+  verbatim `payload_schema` + on-disk storage flags, catches payload diff, missing point, dense cosine drop).
+- `turbo8 -> turbo8` secondary copy idempotence.
+- Gates G5 (pooled-os8 unbiased recall CI on realistic clustered embeddings) & G6 (`drop_dense_raw_vectors_cache`
+  advising `matrix.dat`, `tq_vectors.dat`, `vectors/*`, `tq_vectors/*` while preserving `quantized*`).
+- Fail-closed `cutover_alias` (refuses without `--confirm-cutover`, refuses while backend is
+  reachable, refuses when SQLite tasks are running/pending, refuses on count mismatch, succeeds cleanly).
+- Full Qdrant `v1.21.0` Alias compatibility matrix (incl. `delete_payload`) + `QdrantStore` A5 protection.
+- Post-cutover `pin_ram` confirming segment UUID rotation / `always_ram=True`.
+"""
+from __future__ import annotations
+
+import json
+import random
+import sqlite3
+import struct
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytest.importorskip("qdrant_client")
+from qdrant_client import QdrantClient, models  # noqa: E402
+
+from core.storage import corpus_layout, qdrant_store  # noqa: E402
+from core.storage.qdrant_store import QdrantCollectionMissing, QdrantStore  # noqa: E402
+from scripts import migrate_paper_collection_format as mig  # noqa: E402
+from scripts import split_papers_corpus as spc  # noqa: E402
+
+LOCAL_URL = "http://127.0.0.1:6333"
+SRC = "migrate_fmt_src_test"
+DST = "migrate_fmt_dst_test"
+DST2 = "migrate_fmt_dst2_test"
+POINTS = 400
+
+
+def _drop_all(client: QdrantClient) -> None:
+    try:
+        aliases = client.get_aliases().aliases or []
+        ops = [
+            models.DeleteAliasOperation(delete_alias=models.DeleteAlias(alias_name=a.alias_name))
+            for a in aliases if a.alias_name in (SRC, DST, DST2)
+        ]
+        if ops:
+            client.update_collection_aliases(change_aliases_operations=ops)
+    except Exception:
+        pass
+    for name in (SRC, DST, DST2):
+        for attempt in range(4):
+            try:
+                client.delete_collection(name)
+                break
+            except Exception:
+                if attempt == 3:
+                    raise
+                time.sleep(0.5 * (attempt + 1))
+
+
+@pytest.fixture()
+def client():
+    try:
+        c = QdrantClient(url=LOCAL_URL, timeout=60)
+        c.get_collections()
+    except Exception as exc:
+        pytest.skip(f"no local Qdrant on {LOCAL_URL}: {exc}")
+    _drop_all(c)
+    c.create_collection(
+        SRC,
+        vectors_config={"dense": models.VectorParams(
+            size=1024, distance=models.Distance.COSINE, on_disk=True,
+            hnsw_config=models.HnswConfigDiff(m=16, ef_construct=100, on_disk=True, max_indexing_threads=1),
+        )},
+        sparse_vectors_config={"sparse": models.SparseVectorParams(
+            index=models.SparseIndexParams(on_disk=True),
+        )},
+        on_disk_payload=True,
+        id_tracker=models.IdTrackerParams(memory=models.Memory.COLD),
+        quantization_config=models.TurboQuantization(
+            turbo=models.TurboQuantQuantizationConfig(bits=models.TurboQuantBitSize.BITS2, always_ram=True)
+        ),
+        optimizers_config=models.OptimizersConfigDiff(
+            default_segment_number=1, indexing_threshold=10, max_optimization_threads=1,
+        ),
+    )
+    for field, schema in [
+        ("paper_id", models.KeywordIndexParams(type=models.KeywordIndexType.KEYWORD, on_disk=True)),
+        ("doc_id", models.KeywordIndexParams(type=models.KeywordIndexType.KEYWORD, on_disk=True)),
+        ("venue", models.KeywordIndexParams(type=models.KeywordIndexType.KEYWORD, on_disk=True)),
+        ("year", models.IntegerIndexParams(type=models.IntegerIndexType.INTEGER, lookup=True, range=True, on_disk=True)),
+        ("source_type", models.KeywordIndexParams(type=models.KeywordIndexType.KEYWORD, on_disk=True)),
+        ("venue_tier", models.KeywordIndexParams(type=models.KeywordIndexType.KEYWORD, on_disk=True)),
+        ("withdrawn", models.BoolIndexParams(type=models.BoolIndexType.BOOL, on_disk=True)),
+    ]:
+        c.create_payload_index(SRC, field_name=field, field_schema=schema, wait=True)
+
+    rng = np.random.default_rng(2026)
+    py_rng = random.Random(2026)
+    # Smooth low-rank semantic manifold (16-d subspace in 1024-d) mirrors real BGE-M3 geometry
+    basis, _ = np.linalg.qr(rng.normal(size=(1024, 16)).astype(np.float32))
+    vecs = rng.normal(size=(POINTS, 16)).astype(np.float32) @ basis.T + 0.05 * rng.normal(size=(POINTS, 1024)).astype(np.float32)
+    vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
+    pts = []
+    for i in range(POINTS):
+        s_idx = sorted(py_rng.sample(range(1, 50000), 5))
+        payload = {
+            "paper_id": f"arxiv-2601.{i:05d}",
+            "doc_id": f"doc-{i}",
+            "venue": "arXiv",
+            "year": 2026,
+            "source_type": "paper",
+            "venue_tier": "preprint",
+            "content": f"chunk {i} content text",
+        }
+        if i % 20 == 0:
+            payload["withdrawn"] = True
+        pts.append(models.PointStruct(
+            id=py_rng.randrange(1, 2 ** 60),
+            vector={
+                "dense": vecs[i].tolist(),
+                "sparse": models.SparseVector(indices=s_idx, values=[round(py_rng.uniform(0.2, 2.0), 4) for _ in s_idx]),
+            },
+            payload=payload,
+        ))
+    for s in range(0, POINTS, 100):
+        c.upsert(SRC, points=pts[s:s + 100], wait=True)
+    for _ in range(120):
+        info = c.get_collection(SRC)
+        if info.status == models.CollectionStatus.GREEN and (info.indexed_vectors_count or 0) >= POINTS * 2:
+            break
+        time.sleep(0.5)
+    yield c
+    _drop_all(c)
+
+
+def _wait_green(client: QdrantClient, col: str, min_indexed: int = POINTS * 2) -> None:
+    for _ in range(120):
+        info = client.get_collection(col)
+        if info.status == models.CollectionStatus.GREEN and (info.indexed_vectors_count or 0) >= min_indexed:
+            return
+        time.sleep(0.5)
+    raise AssertionError(f"{col} did not reach green (indexed={client.get_collection(col).indexed_vectors_count})")
+
+
+def _make_tasks_db(path: Path, rows: list[tuple[int, str, str]]) -> Path:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, task_type TEXT, status TEXT)")
+        conn.executemany("INSERT INTO tasks VALUES (?, ?, ?)", rows)
+        conn.commit()
+    finally:
+        conn.close()
+    return path
+
+
+def test_create_copy_verify_idempotence_and_cutover_alias_matrix(client, tmp_path, monkeypatch):
+    rest = spc.Rest(LOCAL_URL)
+
+    # 1. Create mirrors exact source config with turbo8 + bits1 + always_ram=False + server id_tracker=cold
+    created = mig.create_target_collection(rest, SRC, DST, datatype="turbo8", bits="bits1", always_ram=False)
+    assert created["datatype"] == "turbo8"
+    assert "withdrawn" in created["payload_indexes"]
+    info = client.get_collection(DST)
+    assert info.config.params.vectors["dense"].datatype == models.Datatype.TURBO8
+    assert info.config.params.id_tracker == models.IdTrackerParams(memory=models.Memory.COLD)
+    assert info.config.quantization_config.turbo.bits == models.TurboQuantBitSize.BITS1
+    assert info.config.quantization_config.turbo.always_ram is False
+    assert info.config.params.sparse_vectors["sparse"].index.on_disk is True
+    assert info.config.params.on_disk_payload is True
+    with pytest.raises(SystemExit):
+        mig.create_target_collection(rest, SRC, DST)
+
+    # 2. Active SQLite task refuses copy; idle DB allows 3-range copy with distinct per-range f16 sidecars
+    busy_db = _make_tasks_db(tmp_path / "busy.db", [(1, "ingest_pipeline", "running")])
+    idle_db = _make_tasks_db(tmp_path / "idle.db", [(1, "ingest_pipeline", "completed")])
+    with pytest.raises(RuntimeError, match="tasks are running/pending"):
+        mig.copy_collection_range(
+            client, SRC, DST, state_path=tmp_path / "blocked.json",
+            disk_path=tmp_path, min_free_gib=0.0, qdrant_cgroup=None, tasks_db=busy_db,
+        )
+
+    all_ids = sorted(mig._scroll_ids_stream(client, SRC))
+    bounds = [None, all_ids[130] + 1, all_ids[270], None]
+    total_sidecar_bytes = 0
+    seen_sidecar_ids = set()
+    for idx in range(3):
+        sidecar = tmp_path / f"backup_r{idx}.bin"
+        st = mig.copy_collection_range(
+            client, SRC, DST, state_path=tmp_path / f"r{idx}.json", batch=64,
+            start_id=bounds[idx], end_id=bounds[idx + 1],
+            disk_path=tmp_path, min_free_gib=0.0, qdrant_cgroup=None,
+            f16_sidecar=sidecar, tasks_db=idle_db,
+        )
+        assert st["done"] is True
+        raw = sidecar.read_bytes()
+        total_sidecar_bytes += len(raw)
+        stride = 8 + 1024 * 2
+        assert len(raw) % stride == 0
+        for off in range(0, len(raw), stride):
+            pid, = struct.unpack("<Q", raw[off:off + 8])
+            seen_sidecar_ids.add(pid)
+    _wait_green(client, DST)
+    assert total_sidecar_bytes == POINTS * (8 + 1024 * 2)
+    assert seen_sidecar_ids == set(all_ids)
+
+    # 3. Verify Gates G1-G4a PASS on intact copy & hit full requested sample count (Helium/Neon P0)
+    v_ok = mig.verify_migration(client, SRC, DST, fidelity_sample=200, reembed_sample=0)
+    assert v_ok["ok"] is True, v_ok["errors"]
+    assert v_ok["g1_g2"]["checked_ids"] == POINTS
+    assert v_ok["g3_schema_match"] is True
+    assert v_ok["g4a_quant_fidelity"]["sampled"] == 200
+    assert v_ok["g4a_quant_fidelity"]["cosine"]["count"] == 200
+    assert v_ok["g4a_quant_fidelity"]["cosine"]["min"] >= mig.DEFAULT_MIN_QUANT_COSINE
+    assert any(c["field"] == "withdrawn" and c["source"] == 20 and c["target"] == 20 for c in v_ok["g3_filters"])
+
+    # 4. turbo8 -> turbo8 copy idempotence (Opus Stage-2 requirement)
+    mig.create_target_collection(rest, DST, DST2, datatype="turbo8", bits="bits1", always_ram=False)
+    mig.copy_collection_range(
+        client, DST, DST2, state_path=tmp_path / "t8_to_t8.json", batch=100,
+        disk_path=tmp_path, min_free_gib=0.0, qdrant_cgroup=None,
+    )
+    _wait_green(client, DST2)
+    sample50 = all_ids[:50]
+    p1 = {p.id: p.vector["dense"] for p in client.retrieve(DST, ids=sample50, with_vectors=["dense"])}
+    p2 = {p.id: p.vector["dense"] for p in client.retrieve(DST2, ids=sample50, with_vectors=["dense"])}
+    assert all(np.allclose(p1[i], p2[i], atol=1e-6) for i in sample50)
+    client.delete_collection(DST2)
+
+    # 5. Verify catches payload mutation, dense cosine drop, and missing point (Neon P2 #12)
+    orig_pt = client.retrieve(DST, ids=[all_ids[0]], with_payload=True, with_vectors=True)[0]
+    client.set_payload(DST, payload={"venue": "TAMPERED"}, points=[all_ids[0]], wait=True)
+    v_bad = mig.verify_migration(client, SRC, DST, fidelity_sample=POINTS, reembed_sample=0)
+    assert v_bad["ok"] is False and any("payload diffs" in e for e in v_bad["errors"])
+    client.set_payload(DST, payload={"venue": orig_pt.payload["venue"]}, points=[all_ids[0]], wait=True)
+
+    flipped = [-float(x) for x in orig_pt.vector["dense"]]
+    client.upsert(DST, points=[models.PointStruct(
+        id=orig_pt.id, vector={"dense": flipped, "sparse": orig_pt.vector["sparse"]}, payload=orig_pt.payload
+    )], wait=True)
+    v_cos_bad = mig.verify_migration(client, SRC, DST, fidelity_sample=POINTS, reembed_sample=0)
+    assert v_cos_bad["ok"] is False and any("min dense cosine" in e for e in v_cos_bad["errors"])
+    client.upsert(DST, points=[models.PointStruct(
+        id=orig_pt.id, vector=orig_pt.vector, payload=orig_pt.payload
+    )], wait=True)
+
+    client.delete(DST, points_selector=models.PointIdsList(points=[all_ids[-1]]), wait=True)
+    v_miss = mig.verify_migration(client, SRC, DST, fidelity_sample=POINTS, reembed_sample=0)
+    assert v_miss["ok"] is False and any("exact count mismatch" in e for e in v_miss["errors"])
+    with pytest.raises(RuntimeError, match="final G1/G2 failed"):
+        mig.cutover_alias(
+            client, rest, SRC, DST, confirm_cutover=True,
+            backend_health_urls=("http://127.0.0.1:1/health",), tasks_db=idle_db,
+        )
+    # Restore missing point from source
+    src_last = client.retrieve(SRC, ids=[all_ids[-1]], with_payload=True, with_vectors=True)[0]
+    client.upsert(DST, points=[models.PointStruct(id=src_last.id, vector=src_last.vector, payload=src_last.payload)], wait=True)
+    _wait_green(client, DST)
+
+    # 6. Gate G5 pooled-os8 recall (clustered embeddings) + G6 fail-closed check when storage_path=None
+    rng_q = np.random.default_rng(77)
+    sample_vecs = [
+        (np.asarray(p.vector["dense"], dtype=np.float32) + 0.05 * rng_q.normal(size=1024).astype(np.float32)).tolist()
+        for p in client.retrieve(SRC, ids=all_ids[:20], with_vectors=["dense"])
+    ]
+    qfile = tmp_path / "q.json"
+    qfile.write_text(json.dumps([f"q{i}" for i in range(len(sample_vecs))]), encoding="utf-8")
+    monkeypatch.setattr(mig, "embed_queries", lambda *_a, **_kw: sample_vecs)
+    with pytest.raises(ValueError, match="G6 requires --storage-path"):
+        mig.run_shadow_gates(client, SRC, DST, query_file=qfile, cold_queries=5, storage_path=None)
+    g5 = mig.run_shadow_gates(
+        client, SRC, DST, query_file=qfile, source_os=2.0, target_os=6.0,
+        pool_os=8.0, limit=20, cold_queries=0,
+    )
+    assert g5["ok"] is True, g5["errors"]
+    assert g5["g5_recall"]["target_r10"] >= 0.9
+
+    # 7. Cutover fail-closed checks: no confirm, reachable backend, busy tasks DB
+    with pytest.raises(SystemExit):
+        mig.cutover_alias(client, rest, SRC, DST, confirm_cutover=False, backend_health_urls=(), tasks_db=idle_db)
+    with pytest.raises(RuntimeError, match="backend still reachable"):
+        mig.cutover_alias(client, rest, SRC, DST, confirm_cutover=True,
+                          backend_health_urls=(f"{LOCAL_URL}/readyz",), tasks_db=idle_db)
+    with pytest.raises(RuntimeError, match="SQLite tasks still running/pending"):
+        mig.cutover_alias(client, rest, SRC, DST, confirm_cutover=True,
+                          backend_health_urls=("http://127.0.0.1:1/health",), tasks_db=busy_db)
+
+    # Clean cutover when backend is stopped and task queue is idle
+    cut = mig.cutover_alias(
+        client, rest, SRC, DST, confirm_cutover=True,
+        backend_health_urls=("http://127.0.0.1:1/health", "http://127.0.0.1:2/health"),
+        tasks_db=idle_db,
+    )
+    assert cut["cutover_ok"] is True and cut["alias"] == SRC and cut["target_collection"] == DST
+
+    # 8. Full Qdrant v1.21.0 Alias Compatibility Matrix (incl. delete_payload for withdrawn sync)
+    assert client.collection_exists(SRC) is True
+    assert client.get_collection(SRC).points_count == POINTS
+    assert client.count(SRC, exact=True).count == POINTS
+    assert len(client.scroll(SRC, limit=5)[0]) == 5
+    assert len(client.retrieve(SRC, ids=[all_ids[0]])) == 1
+    new_id = 9_000_000_000_001
+    client.upsert(SRC, points=[models.PointStruct(
+        id=new_id,
+        vector={"dense": sample_vecs[0], "sparse": models.SparseVector(indices=[1, 2], values=[1.0, 0.5])},
+        payload={"paper_id": "arxiv-2699.99999", "doc_id": "doc-new", "venue": "arXiv", "year": 2026,
+                 "source_type": "paper", "venue_tier": "preprint", "content": "new chunk"},
+    )], wait=True)
+    client.set_payload(SRC, payload={"withdrawn": True}, points=[new_id], wait=True)
+    assert client.retrieve(SRC, ids=[new_id], with_payload=True)[0].payload["withdrawn"] is True
+    client.delete_payload(SRC, keys=["withdrawn"], points=[new_id], wait=True)
+    assert "withdrawn" not in client.retrieve(SRC, ids=[new_id], with_payload=True)[0].payload
+    assert len(client.query_points(SRC, query=sample_vecs[0], using="dense", limit=5).points) == 5
+    assert len(client.query_points(SRC, prefetch=[
+        models.Prefetch(query=sample_vecs[0], using="dense", limit=10),
+        models.Prefetch(query=models.SparseVector(indices=[1], values=[1.0]), using="sparse", limit=10),
+    ], query=models.FusionQuery(fusion=models.Fusion.RRF), limit=5).points) == 5
+    client.create_payload_index(SRC, field_name="embed_fp",
+                                field_schema=models.KeywordIndexParams(type=models.KeywordIndexType.KEYWORD, on_disk=True),
+                                wait=True)
+    assert "embed_fp" in client.get_collection(SRC).payload_schema
+    client.update_collection(SRC, optimizers_config=models.OptimizersConfigDiff(indexing_threshold=10))
+    client.delete(SRC, points_selector=models.PointIdsList(points=[new_id]), wait=True)
+    assert client.count(SRC, exact=True).count == POINTS
+    assert rest.call("GET", f"/collections/{SRC}")["points_count"] == POINTS
+    assert rest.call("GET", f"/collections/{SRC}/exists")["exists"] is True
+    assert rest.call("POST", f"/collections/{SRC}/points/count", {"exact": True})["count"] == POINTS
+
+    # QdrantStore through alias must NOT recreate, AND under split layout missing `papers` raises QdrantCollectionMissing (A5)
+    monkeypatch.setattr(corpus_layout, "QDRANT_PAPERS_COLLECTION", SRC)
+    monkeypatch.setattr(qdrant_store, "QDRANT_PAPERS_COLLECTION", SRC)
+    monkeypatch.setattr(qdrant_store, "current_layout", lambda: corpus_layout.CorpusLayout(split=True, papers_legacy_mixed=False))
+    store = QdrantStore.__new__(QdrantStore)
+    store.collection_name = SRC
+    store.client = client
+    store._ensure_collection(create_if_missing=True)
+
+    missing_store = QdrantStore.__new__(QdrantStore)
+    missing_store.collection_name = "nonexistent_split_papers_test"
+    missing_store.client = client
+    monkeypatch.setattr(corpus_layout, "QDRANT_PAPERS_COLLECTION", "nonexistent_split_papers_test")
+    with pytest.raises(QdrantCollectionMissing):
+        missing_store._ensure_collection(create_if_missing=True)
+
+    # 9. Post-cutover pin-ram refuses alias name, sets always_ram=True on physical target, and rotates segments
+    with pytest.raises(RuntimeError, match="physical collection name"):
+        mig.pin_ram(client, rest, SRC, storage_path=None, poll_s=0.5, timeout_s=30.0)
+    pinned = mig.pin_ram(client, rest, DST, storage_path=None, poll_s=0.5, timeout_s=120.0)
+    assert pinned["always_ram"] is True and pinned["bits"] == "bits1"
+    assert pinned["uuids_rotated"] is True
+    assert client.get_collection(SRC).config.quantization_config.turbo.always_ram is True
+    # Calling pin_ram a second time short-circuits cleanly
+    pinned2 = mig.pin_ram(client, rest, DST, storage_path=None, poll_s=0.5, timeout_s=30.0)
+    assert pinned2["already_pinned"] is True
+
+
+def test_drop_dense_raw_vectors_cache_matches_v121_layout_and_preserves_quantized(tmp_path):
+    """Neon P0 #1: advises matrix.dat, tq_vectors.dat, vectors/*, tq_vectors/* while leaving
+    quantized.data, quantized_data/*, *.json, and status.dat untouched."""
+    base = tmp_path / "collections" / "c1" / "0" / "segments" / "seg0" / "vector_storage-dense"
+    for rel in [
+        "matrix.dat",
+        "tq_vectors.dat",
+        "vectors/chunk_0.mmap",
+        "vectors/config.json",
+        "vectors/status.dat",
+        "tq_vectors/chunk_0.mmap",
+        "tq_vectors/config.json",
+        "quantized.data",
+        "quantized.config.json",
+        "quantized_data/chunk_0.mmap",
+        "quantized_offsets_data/chunk_0.mmap",
+    ]:
+        p = base / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x" * 64)
+
+    assert mig._is_raw_dense_vector_file("0/segments/seg0/vector_storage-dense/matrix.dat") is True
+    assert mig._is_raw_dense_vector_file("0/segments/seg0/vector_storage-dense/tq_vectors.dat") is True
+    assert mig._is_raw_dense_vector_file("0/segments/seg0/vector_storage-dense/vectors/chunk_0.mmap") is True
+    assert mig._is_raw_dense_vector_file("0/segments/seg0/vector_storage-dense/tq_vectors/chunk_0.mmap") is True
+    assert mig._is_raw_dense_vector_file("0/segments/seg0/vector_storage-dense/quantized.data") is False
+    assert mig._is_raw_dense_vector_file("0/segments/seg0/vector_storage-dense/quantized_data/chunk_0.mmap") is False
+    assert mig._is_raw_dense_vector_file("0/segments/seg0/vector_storage-dense/vectors/config.json") is False
+    assert mig._is_raw_dense_vector_file("0/segments/seg0/vector_storage-dense/vectors/status.dat") is False
+    assert mig.drop_dense_raw_vectors_cache(tmp_path, "c1") == 4
+
+
+def test_wait_for_qdrant_headroom_pauses_and_fails_closed():
+    calls = {"n": 0}
+    stats_seq = [
+        {"anon": int(11.5 * 1024 ** 3)},  # breaches > 11.0 GiB
+        {"anon": int(9.0 * 1024 ** 3)},   # breaches PSI
+        {"anon": int(9.0 * 1024 ** 3)},   # breaches MemAvailable
+        {"anon": int(9.0 * 1024 ** 3)},   # healthy
+    ]
+    psi_seq = [{"avg10": 0.0}, {"avg10": 6.2}, {"avg10": 0.0}, {"avg10": 0.0}]
+    avail_seq = [2048.0, 2048.0, 1024.0, 2048.0]
+
+    pauses = mig.wait_for_qdrant_headroom(
+        qdrant_cgroup=Path("/mock"),
+        stat_fn=lambda _p: stats_seq[min(calls["n"], 3)],
+        psi_fn=lambda _p: psi_seq[min(calls["n"], 3)],
+        avail_fn=lambda: avail_seq[min(calls["n"], 3)],
+        sleep_fn=lambda _s: calls.__setitem__("n", calls["n"] + 1),
+    )
+    assert pauses == 3
+
+    # Fail-closed when cgroup/meminfo is unreadable (Helium/Neon P1)
+    with pytest.raises(RuntimeError, match="memory.stat"):
+        mig.wait_for_qdrant_headroom(
+            qdrant_cgroup=Path("/missing"), stat_fn=lambda _p: {}, psi_fn=lambda _p: {"avg10": 0.0}, avail_fn=lambda: 2048.0
+        )
+    with pytest.raises(RuntimeError, match="memory.pressure"):
+        mig.wait_for_qdrant_headroom(
+            qdrant_cgroup=Path("/missing"), stat_fn=lambda _p: {"anon": 100}, psi_fn=lambda _p: {}, avail_fn=lambda: 2048.0
+        )
+    with pytest.raises(RuntimeError, match="MemAvailable"):
+        mig.wait_for_qdrant_headroom(
+            qdrant_cgroup=Path("/missing"), stat_fn=lambda _p: {"anon": 100}, psi_fn=lambda _p: {"avg10": 0.0}, avail_fn=lambda: None
+        )
