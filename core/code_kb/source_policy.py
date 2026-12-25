@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Optional
 
 
@@ -40,6 +41,9 @@ LANG_BY_NAME = {
 }
 
 FALLBACK_EXTS = {".env", ".properties", ".cfg", ".conf", ".editorconfig", ".sass"}
+# Documentation files the Journal document pipeline owns; index_code walks them with the code.
+DOC_EXTS = frozenset({".md", ".mdx", ".markdown", ".rst", ".adoc", ".txt"})
+DOC_GLOBS = ["*.md", "*.mdx", "*.markdown", "*.rst", "*.adoc", "*.txt"]
 DEFAULT_MAX_CHUNK_SIZE = 1500
 MAX_FILE_BYTES = 2 * 1024 * 1024
 
@@ -63,12 +67,30 @@ def resolve_language(path: str) -> Optional[str]:
     return LANG_BY_EXT.get(source_extension(path))
 
 
+# GitHub Linguist heuristics.yml, `.m` rule named `objectivec`. Anything else with a `.m`
+# extension is MATLAB (we only ship the objc and matlab grammars).
+_OBJC_M_SOURCE_RE = re.compile(
+    r"^\s*(@(interface|class|protocol|property|end|synchronised|selector|implementation)\b"
+    r'|#import\s+.+\.h[">])', re.M)
+
+
+def refine_language(path: str, source: str, language: Optional[str]) -> Optional[str]:
+    """Refine the extension-based language after the source has been read."""
+
+    if language == "objc" and source_extension(path) == ".m":
+        return "objc" if _OBJC_M_SOURCE_RE.search(source) else "matlab"
+    return language
+
+
 __all__ = [
     "DEFAULT_MAX_CHUNK_SIZE",
+    "DOC_EXTS",
+    "DOC_GLOBS",
     "FALLBACK_EXTS",
     "LANG_BY_EXT",
     "LANG_BY_NAME",
     "MAX_FILE_BYTES",
+    "refine_language",
     "resolve_language",
     "source_extension",
 ]
