@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from conftest import git_init_repo
+from tests.conftest import git_init_repo
 
 # Code KB chunking needs chonkie[code] (bundles the tree-sitter grammar pack); skip
 # cleanly where it's absent (it's a required dep in requirements.txt, optional on CI).
@@ -526,3 +526,147 @@ def test_iter_repo_files_no_git_repo_indexes_everything(tmp_path):
     (tmp_path / "ignored.py").write_text("def b():\n    return 2\n", encoding="utf-8")
     rels = {rel for _, rel in iter_repo_files(str(tmp_path))}
     assert rels == {"keep.py", "ignored.py"}, rels   # no git → nothing filtered
+
+
+# ------------------- non-UTF-8 sources and MATLAB `.m` (plan 2026-12-03) ------------------- #
+
+MATLAB_FUNCTIONS = '''\
+% 滤波工具
+function y = smooth_signal(x)
+    y = filter(ones(1, 5) / 5, 1, x);
+end
+'''
+
+
+def _matlab_eight_function_sample() -> str:
+    parts = []
+    for i in range(8):
+        body = "".join(
+            f"    % step {j} of stage {i}: smooth the input and accumulate the running energy\n"
+            f"    acc{j} = filter(ones(1, {j + 2}) / {j + 2}, 1, x) + {i * 10 + j};\n"
+            for j in range(5))
+        parts.append(f"function y = stage_{i}(x)\n{body}    y = acc0;\nend\n")
+    return "\n".join(parts)
+
+
+def test_chunk_file_indexes_gbk_matlab_file(tmp_path):
+    from core.code_kb.source_text import local_legacy_encoding
+
+    path = tmp_path / "CFARDetector.m"
+    path.write_bytes(MATLAB_FUNCTIONS.encode("gbk"))
+    chunks = chunk_file(str(path), str(tmp_path))
+    assert chunks, "a GBK file must be indexed, not silently skipped"
+    assert chunks[0].path == "CFARDetector.m"
+    assert any(c.label == "smooth_signal" for c in chunks)
+    if local_legacy_encoding() == "gb18030":  # round trip only where the code page is GBK
+        assert "滤波工具" in "".join(c.code for c in chunks)
+
+
+def test_chunk_file_indexes_cp1252_file_and_keeps_its_text(tmp_path):
+    path = tmp_path / "legacy.c"
+    path.write_bytes("// Hervé Brönnimann\nint value(void) { return 1; }\n".encode("cp1252"))
+    chunks = chunk_file(str(path), str(tmp_path))
+    assert chunks
+    assert "Hervé Brönnimann" in "".join(c.code for c in chunks)
+
+
+def test_chunk_file_utf8_crlf_matches_lf_chunks(tmp_path):
+    lf = tmp_path / "lf.py"
+    crlf = tmp_path / "crlf.py"
+    lf.write_bytes(SAMPLE.encode("utf-8"))
+    crlf.write_bytes(SAMPLE.replace("\n", "\r\n").encode("utf-8"))
+    lf_chunks = [(c.start_line, c.end_line, c.code) for c in chunk_file(str(lf), str(tmp_path))]
+    crlf_chunks = [(c.start_line, c.end_line, c.code) for c in chunk_file(str(crlf), str(tmp_path))]
+    assert lf_chunks and lf_chunks == crlf_chunks
+
+
+def test_chunk_file_skips_nul_file_with_a_warning(tmp_path, caplog):
+    import logging
+
+    path = tmp_path / "blob.m"
+    path.write_bytes(b"x = 1;\x00\x01\x02")
+    with caplog.at_level(logging.WARNING, logger="core.code_kb.chunker"):
+        assert chunk_file(str(path), str(tmp_path)) == []
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("blob.m" in r.getMessage() and "NUL" in r.getMessage() for r in warnings)
+
+
+@pytest.mark.parametrize("name, source, expected", [
+    ("a.m", "function y = f(x)\n  y = x;\nend\n", "matlab"),
+    ("b.m", "% smoothing script\nx = 1:10;\nplot(x);\n", "matlab"),
+    ("c.m", '#import "Foo.h"\nint main(void) { return 0; }\n', "objc"),
+    ("d.m", "@implementation Foo\n- (void)bar {}\n@end\n", "objc"),
+    ("e.m", "  @interface Foo : NSObject\n@end\n", "objc"),
+    ("f.mm", "function y = f(x)\n", "objc"),
+    ("g.py", "def f(x):\n    return x\n", "python"),
+])
+def test_refine_language_for_dot_m(name, source, expected):
+    from core.code_kb.source_policy import refine_language, resolve_language
+
+    assert refine_language(name, source, resolve_language(name)) == expected
+
+
+def test_refine_language_leaves_missing_language_alone():
+    from core.code_kb.source_policy import refine_language
+
+    assert refine_language("notes.env", "A=1\n", None) is None
+
+
+def test_load_source_reports_refined_language(tmp_path):
+    from core.code_kb.chunker import load_source
+
+    matlab = tmp_path / "m.m"
+    objc = tmp_path / "o.m"
+    matlab.write_text("function y = f(x)\n  y = x;\nend\n", encoding="utf-8")
+    objc.write_text('#import "Foo.h"\n@implementation Foo\n@end\n', encoding="utf-8")
+    assert load_source(str(matlab), str(tmp_path)) == ("m.m", matlab.read_text(encoding="utf-8"), "matlab")
+    assert load_source(str(objc), str(tmp_path))[2] == "objc"
+    assert load_source(str(tmp_path / "missing.m"), str(tmp_path)) is None
+
+
+def test_matlab_chunks_start_at_function_lines(tmp_path):
+    path = tmp_path / "Stages.m"
+    path.write_text(_matlab_eight_function_sample(), encoding="utf-8")
+    chunks = chunk_file(str(path), str(tmp_path))
+    assert len(chunks) > 1
+    for chunk in chunks:
+        assert chunk.code.lstrip().startswith("function"), chunk.code[:60]
+
+
+@pytest.mark.parametrize("code, label", [
+    ("function y = smooth_signal(x)\n  y = x;\nend\n", "smooth_signal"),
+    ("function [a, b] = split_pair(x)\n  a = x;\nend\n", "split_pair"),
+    ("function run_all\n  disp(1)\nend\n", "run_all"),
+    ("function run_one(x)\n  disp(x)\nend\n", "run_one"),
+    ("def f(x):\n    return x\n", "f"),
+    ("function g(a) {\n  var out = a;\n}\n", "g"),
+    ("export async function load(url) {\n  return url;\n}\n", "load"),
+])
+def test_label_names_the_function_not_its_matlab_output(code, label):
+    from core.code_kb.chunker import _label
+
+    assert _label(code) == label
+
+
+def test_plugin_source_regexes_match_core():
+    # The standalone plugin cannot import core; its `.m` objectivec heuristic and symbol
+    # label regex are copies. A drifted copy would tag/label the same file differently.
+    import ast
+    import pathlib
+
+    plugin_src = (pathlib.Path(__file__).resolve().parent.parent
+                  / "mcp_plugin" / "retrieval_mcp.py").read_text(encoding="utf-8")
+    found: dict[str, tuple[str, int]] = {}
+    for node in ast.parse(plugin_src).body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and getattr(node.targets[0], "id", None) in {"_LABEL_RE", "_OBJC_M_SOURCE_RE"}
+                and isinstance(node.value, ast.Call)):
+            call = node.value
+            flags = 0
+            for arg in call.args[1:]:
+                flags |= {"re.M": 8, "re.MULTILINE": 8}[ast.unparse(arg)]
+            found[node.targets[0].id] = (ast.literal_eval(call.args[0]), flags)
+    from core.code_kb import chunker, source_policy
+    assert found["_LABEL_RE"] == (chunker._LABEL_RE.pattern, chunker._LABEL_RE.flags & 8)
+    assert found["_OBJC_M_SOURCE_RE"] == (
+        source_policy._OBJC_M_SOURCE_RE.pattern, source_policy._OBJC_M_SOURCE_RE.flags & 8)
