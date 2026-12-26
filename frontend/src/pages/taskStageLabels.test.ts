@@ -47,8 +47,11 @@ describe('nodeNameLabel', () => {
   // not a lookup table).
   it('translates ingest_pipeline stage titles, keeping venue/year as-is', () => {
     expect(nodeNameLabel('Download SIGIR 2026 PDFs')).toBe('下载 SIGIR 2026 PDF');
+    expect(nodeNameLabel('Fetch SIGIR 2026 PDFs on cfscan into the volume')).toBe('cfscan 下载 SIGIR 2026 PDF → 115');
+    expect(nodeNameLabel('Receive SIGIR 2026 PDFs (volume)')).toBe('从 115 同步 SIGIR 2026 PDF 到 .88');
     expect(nodeNameLabel('Extract SIGIR 2026 (KSS marker)')).toBe('解析 SIGIR 2026（KSS 标记）');
     expect(nodeNameLabel('Extract SIGIR 2026 (local marker)')).toBe('解析 SIGIR 2026（本地标记）');
+    expect(nodeNameLabel('Extract KDD 2026 (local pvl_worker)')).toBe('解析 KDD 2026（本地 pvl_worker）');
     expect(nodeNameLabel('Preindex SIGIR 2026 → SQL')).toBe('预索引 SIGIR 2026 → SQL');
     expect(nodeNameLabel('Embed SIGIR 2026 (KSS BGE-M3)')).toBe('向量化 SIGIR 2026（KSS BGE-M3）');
     expect(nodeNameLabel('Embed SIGIR 2026 (local BGE-M3)')).toBe('向量化 SIGIR 2026（本地 BGE-M3）');
@@ -68,7 +71,8 @@ describe('workflowNodeLabel', () => {
   // `subtask_key` (app/services/pipeline/stages.py's `key=...`) instead,
   // which is never parameterized, for a fixed short label with none of that.
   it('gives ingest_pipeline nodes fixed short labels regardless of venue/year/tool', () => {
-    expect(workflowNodeLabel('download', 'ingest_pipeline', 'Download SIGIR 2026 PDFs')).toBe('下载');
+    expect(workflowNodeLabel('fetch', 'ingest_pipeline', 'Fetch SIGIR 2026 PDFs on cfscan into the volume')).toBe('cfscan 下载→115');
+    expect(workflowNodeLabel('download', 'ingest_pipeline', 'Receive SIGIR 2026 PDFs (volume)')).toBe('同步到 .88');
     expect(workflowNodeLabel('extract', 'ingest_pipeline', 'Extract SIGIR 2026 (KSS marker)')).toBe('转换');
     expect(workflowNodeLabel('extract', 'ingest_pipeline', 'Extract SIGIR 2026 (local marker)')).toBe('转换');
     expect(workflowNodeLabel('preindex', 'ingest_pipeline', 'Preindex SIGIR 2026 → SQL')).toBe('预索引');
@@ -78,7 +82,7 @@ describe('workflowNodeLabel', () => {
   });
 
   it('applies the same fixed vocabulary to icml2026_external_pipeline (shares stage keys with ingest_pipeline)', () => {
-    expect(workflowNodeLabel('download', 'icml2026_external_pipeline', 'Download ICML 2026 PDFs')).toBe('下载');
+    expect(workflowNodeLabel('download', 'icml2026_external_pipeline', 'Download ICML 2026 PDFs')).toBe('同步到 .88');
   });
 
   it('gives upload_pipeline nodes their own fixed short labels — "extract" means something different there', () => {
@@ -101,7 +105,11 @@ describe('workflowNodeLabel', () => {
   // through to the parameterized nodeNameLabel translation.
   it('resolves the fixed short label from the title when subtask_key is null (real .88 data shape)', () => {
     expect(workflowNodeLabel(null, 'ingest_pipeline', 'Download SIGIR 2026 PDFs')).toBe('下载');
+    expect(workflowNodeLabel(null, 'ingest_pipeline', 'Fetch SIGIR 2026 PDFs on cfscan into the volume')).toBe('cfscan 下载→115');
+    expect(workflowNodeLabel(null, 'ingest_pipeline', 'Receive SIGIR 2026 PDFs (volume)')).toBe('同步到 .88');
     expect(workflowNodeLabel(null, 'ingest_pipeline', 'Extract SIGIR 2026 (local marker)')).toBe('转换');
+    expect(workflowNodeLabel(null, 'ingest_pipeline', 'Extract KDD 2026 (local pvl_worker)')).toBe('转换');
+    expect(workflowNodeLabel('extract', 'ingest_pipeline', 'Extract KDD 2026 (local pvl_worker)')).toBe('转换');
     expect(workflowNodeLabel(null, 'ingest_pipeline', 'Preindex SIGIR 2026 → SQL')).toBe('预索引');
     expect(workflowNodeLabel(null, 'ingest_pipeline', 'Embed SIGIR 2026 (local BGE-M3)')).toBe('向量化');
     expect(workflowNodeLabel(null, 'ingest_pipeline', 'Ingest SIGIR 2026 → Qdrant')).toBe('入库');
