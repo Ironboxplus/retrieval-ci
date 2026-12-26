@@ -385,7 +385,8 @@ def test_scanner_only_reads_store_attributes_that_really_exist(store):
     # And the instance state this fixture fabricates must stay a subset of what
     # a genuinely constructed store carries, so the next invented attribute
     # fails here rather than in production.
-    assert set(vars(store.store)) <= {"collection_name", "client", "qdrant_dir"}
+    # (`client` is a property; an assigned client lives in `_pinned_client`.)
+    assert set(vars(store.store)) <= {"collection_name", "_pinned_client", "qdrant_dir"}
 
 
 class TestAliasScopesDoNotMultiplyTheEvidence:
@@ -460,3 +461,98 @@ class TestAliasScopesDoNotMultiplyTheEvidence:
         assert allof.scanned_chunks == one.scanned_chunks, (
             "scanning three spellings of one repo must not treble the chunk count, "
             "which is what pushed a 606-file scope into the 20,000-chunk cap")
+
+
+def test_scan_duplicates_forwards_dense_rescore_params(store, monkeypatch):
+    """Under TurboQuant bits1_5, duplicate scans must forward rescore + oversampling
+    (lifted by MIN_RESCORE_POOL) to query_batch_points so near-duplicates are not missed."""
+    from core.storage import qdrant_store
+
+    _seed(store)
+    monkeypatch.setattr(qdrant_store, "QDRANT_PAPERS_DENSE_OVERSAMPLING", 4.0)
+    monkeypatch.setattr(qdrant_store, "QDRANT_PAPERS_DENSE_MIN_RESCORE_POOL", 400)
+
+    captured_requests = []
+    real_query_batch = store.store.client.query_batch_points
+
+    def spy_query_batch(*, collection_name, requests, **kwargs):
+        captured_requests.extend(requests)
+        return real_query_batch(collection_name=collection_name, requests=requests, **kwargs)
+
+    monkeypatch.setattr(store.store.client, "query_batch_points", spy_query_batch)
+    result = scan_duplicates(store, owner_user_id=OWNER, project=PROJECT, neighbors_per_chunk=9)
+    assert [(p.path_a, p.path_b) for p in result.pairs] == [("app/alpha.py", "app/beta.py")]
+    assert captured_requests
+    for req in captured_requests:
+        assert req.params is not None
+        assert req.params.quantization is not None
+        assert req.params.quantization.rescore is True
+        assert req.params.quantization.oversampling == pytest.approx(400.0 / 10.0)
+
+
+def test_scan_duplicates_exact_pairs_on_turbo8_bits15_collection(monkeypatch):
+    """End-to-end duplicate scan on a 1024-d turbo8 + TurboQuant bits1_5 + by_segment collection."""
+    import json
+    import urllib.request
+    import numpy as np
+    from config import settings
+    from core.storage import qdrant_store
+
+    try:
+        client = QdrantClient(url=LOCAL_URL, timeout=20)
+        client.get_collections()
+    except Exception as exc:
+        pytest.skip(f"no local Qdrant on {LOCAL_URL}: {exc}")
+
+    col = "code_chunks_dupscan_turbo8_test"
+    for attempt in range(4):
+        try:
+            client.delete_collection(col)
+            break
+        except Exception:
+            if attempt == 3:
+                raise
+            time.sleep(0.5)
+
+    try:
+        dense_is_named = settings.embedding.supports_sparse
+        vec_cfg = {"size": 1024, "distance": "Cosine", "datatype": "turbo8", "on_disk": True}
+        body = {
+            "vectors": {"dense": vec_cfg} if dense_is_named else vec_cfg,
+            "quantization_config": {"turbo": {"bits": "bits1_5", "always_ram": False}},
+            "rescoring_strategy": "by_segment",
+        }
+        req = urllib.request.Request(
+            f"{LOCAL_URL}/collections/{col}",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+            method="PUT",
+        )
+        urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=30).read()
+
+        inner = QdrantStore.__new__(QdrantStore)
+        inner.collection_name = col
+        inner.client = client
+        cvs = CodeVectorStore(collection_name=col, store=inner)
+        cvs.ensure_search_payload_indexes()
+
+        rng = np.random.default_rng(202612)
+        basis, _ = np.linalg.qr(rng.normal(size=(1024, 6)).astype(np.float32))
+        vecs = [basis[:, i].astype(np.float32).tolist() for i in range(6)]
+        _seed_vectors(cvs, project=PROJECT, files=[
+            ("app/alpha.py", [vecs[0], vecs[1]]),
+            ("app/beta.py", [vecs[0], vecs[1]]),
+            ("app/gamma.py", [vecs[0], vecs[2]]),
+            ("app/delta.py", [vecs[3], vecs[4]]),
+        ])
+
+        monkeypatch.setattr(qdrant_store, "QDRANT_PAPERS_DENSE_OVERSAMPLING", 4.0)
+        monkeypatch.setattr(qdrant_store, "QDRANT_PAPERS_DENSE_MIN_RESCORE_POOL", 400)
+        result = scan_duplicates(cvs, owner_user_id=OWNER, project=PROJECT)
+        assert [(p.path_a, p.path_b) for p in result.pairs] == [("app/alpha.py", "app/beta.py")]
+        assert result.pairs[0].shared_chunks == 2
+    finally:
+        try:
+            client.delete_collection(col)
+        except Exception:
+            pass
