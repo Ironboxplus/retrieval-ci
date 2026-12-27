@@ -27,7 +27,12 @@ def is_private_lan(host: str | None) -> bool:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return ip.is_private and not ip.is_loopback and not ip.is_link_local
+    return (
+        ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_unspecified
+    )
 
 
 def gate_allows(*, method: str, path: str, client_host: str | None,
