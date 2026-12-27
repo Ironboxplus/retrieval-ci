@@ -1,0 +1,38 @@
+[Unit]
+Description=Arc Retrieval BGE-M3 embedding service (vLLM) on compute .88
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=simple
+WorkingDirectory=/home/arc/retrival-4090-migration/retrival
+Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
+Environment=CUDA_VISIBLE_DEVICES=0
+Environment=HF_HUB_OFFLINE=1
+Environment=TRANSFORMERS_OFFLINE=1
+Environment=NO_PROXY=localhost,127.0.0.1
+Environment=TOKENIZERS_PARALLELISM=false
+# FP32 accumulation (torch's default): the user's decision of 2026-12-07 ("4070已经恢复成满血版本了 ... 恢复成
+# FP32累加"). Measured on this 4070 SUPER that day (torch 2.14 GEMM, 8192^3): fp16 inputs with FP32 accumulation
+# 112.3 TFLOPS, bf16 115.1, fp16 accumulation 96.6, so fp16 accumulation no longer buys speed. From 2026-11-14 to
+# 2026-12-07 this unit put scripts/remote_embed/fp16_accumulation on PYTHONPATH (half-rate FP32 accumulation on
+# GeForce then; 123 -> 171 chunks/s on the arc99 3090). Do not add that PYTHONPATH back:
+# deploy/compute88/verify_embed_service.py fails when it is there. Numeric gate against the stored FlagEmbedding
+# fp16 vectors: dense cos mean >= 0.9999 and min >= 0.998 (tests/test_vllm_client.py).
+# One set of vLLM keys for every host (deploy/compute88/vllm_bge_m3.yaml); only the model directory, the
+# port and the share of the card are this host's. The venv holds vLLM 0.33.0 and bge_m3_sparse_plugin
+# (scripts/remote_embed/bge_m3_sparse_plugin, pinned to that vLLM): never the backend's torch environment.
+# The model directory is a symlink named with the profile's revision (README, "Model services"): the path
+# is what /v1/models reports as `root`, and vllm_client.check_service refuses a path without the revision.
+ExecStart=/home/arc/.venvs/retrival-vllm/bin/vllm serve /home/arc/retrival-4090-migration/.cache/modelscope/BAAI/bge-m3-5617a9f61b028005a4858fdac845db406aefb181 --config /home/arc/retrival-4090-migration/retrival/deploy/compute88/vllm_bge_m3.yaml --port 18200 --gpu-memory-utilization 0.2
+Restart=on-failure
+RestartSec=10
+# model load, torch.compile and CUDA graph capture: 50-75 s on the 3090 with a warm compile cache
+TimeoutStartSec=300
+TimeoutStopSec=60
+LimitNOFILE=65536
+
+[Install]
+WantedBy=default.target
