@@ -1,6 +1,6 @@
 """Local process control and stdio bridge for the Retrieval MCP daemon.
 
-This module deliberately knows nothing about the 32 Retrieval tools.  It is safe
+This module deliberately knows nothing about the 35 Retrieval tools.  It is safe
 for every agent's lightweight stdio shim to import: only ``serve`` imports the
 full FastMCP tool module in its separate process.  The runtime directory is
 per OS user and all mutating files live below it, so stale recovery never touches
@@ -20,6 +20,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import secrets
 import socket
 import stat
@@ -57,10 +58,11 @@ DAEMON_LOCK_DIR = "daemon.lock"
 STARTUP_LOCK_DIR = "startup.lock"
 LOCK_OWNER_FILE = "owner.json"
 STATE_SCHEMA_VERSION = 1
-# 2: the raw handshake carries the shim's working directory.  A shim that sends it
-# must not reuse a daemon that ignores it — that daemon would keep resolving a
-# relative scope against its own directory and answer for the wrong project.
-DAEMON_PROTOCOL_SCHEMA_VERSION = 2
+# 2: the raw handshake carries the shim's working directory.
+# 3: the raw handshake also carries ``tool_surface`` ("full" | "local") so a
+#    ``--local-only`` shim cannot silently reuse an older daemon that ignores it
+#    and advertises all 35 tools instead of the 9 local-disk tools.
+DAEMON_PROTOCOL_SCHEMA_VERSION = 3
 STARTUP_TIMEOUT_SECONDS = 20.0
 STARTUP_LOCK_WAIT_SECONDS = 25.0
 STALE_STARTUP_LOCK_SECONDS = 45.0
@@ -90,6 +92,53 @@ TOOL_SURFACE_NAMES = frozenset({
     "index_public_code_sources", "set_public_code_update_policy", "public_code_job_status",
     "import_public_code_repo",
 })
+
+# Exact complement of the 26 server-side tools on compute `.88`'s `/mcp` endpoint
+# (26 remote + 9 local = 35 unique tools, zero name collision).
+LOCAL_TOOL_SURFACE_NAMES = frozenset({
+    "index_code",
+    "index_code_status",
+    "journal_index_dir",
+    "journal_index_status",
+    "download_paper_pdf",
+    "download_papers",
+    "import_public_code_repo",
+    "delete_code",
+    "delete_journal_docs",
+})
+
+LOCAL_ONLY_INSTRUCTIONS = (
+    "Local-disk companion tools for Retrieval (code/doc indexing, file watchers, "
+    "artifact downloads, and scope deletion). Search, journal query, and playbook "
+    "tools live on the remote /mcp endpoint — always pass explicit absolute paths "
+    "there (index_code prints the canonical scope). Use download_papers(artifacts="
+    "'markdown') to save Markdown (including doc:<id> uploads) to disk, and "
+    "index_code_status(job_id=...) to poll both code jobs and import-... handles."
+)
+
+
+def build_local_mcp(full_mcp: Any) -> Any:
+    """Build the 9-tool local-only FastMCP server by sharing Tool objects from `full_mcp`.
+
+    FastMCP is imported lazily so thin shims and CLI commands never load the MCP SDK.
+    Sharing the compacted Tool instances from `full_mcp._tool_manager` guarantees
+    byte-identical schemas and descriptions with the full surface by construction.
+    """
+    from mcp.server.fastmcp import FastMCP
+
+    local_mcp = FastMCP("retrieval-local", instructions=LOCAL_ONLY_INSTRUCTIONS)
+    source_tools = getattr(getattr(full_mcp, "_tool_manager", None), "_tools", None)
+    if not isinstance(source_tools, dict):
+        raise DaemonControlError("full MCP server does not expose a tool registry for local surface")
+    missing = sorted(LOCAL_TOOL_SURFACE_NAMES - set(source_tools))
+    if missing:
+        raise DaemonControlError(
+            f"cannot build local-only MCP surface; missing tools={missing}"
+        )
+    target_tools = local_mcp._tool_manager._tools  # noqa: SLF001 - FastMCP v1 tool registry
+    for name in sorted(LOCAL_TOOL_SURFACE_NAMES):
+        target_tools[name] = source_tools[name]
+    return local_mcp
 
 
 def _tool_name_surface_digest(names: frozenset[str] | set[str]) -> str:
@@ -224,9 +273,9 @@ def _first_tool_surface_diff_path(actual_surface: Sequence[dict[str, Any]]) -> s
 # 4k-line FastMCP registration module merely to decide whether reuse is safe.
 # Descriptions are normalized with ``inspect.cleandoc`` before hashing, so a
 # Pydantic renderer's shared docstring margin cannot fence an equivalent daemon.
-TOOL_SURFACE_DIGEST = 'bd84c4a7feba3a79a722cc2b9c255675bef23fb6faad2f652685dd3b191b8d02'
+TOOL_SURFACE_DIGEST = 'a5c8d1662e5de3b2f1bd12e2d7421f653ed25b5a0f0c2550ceb65db0b33d1a46'
 
-# This mirrors the normalized 34-tool public contract at field granularity. It
+# This mirrors the normalized 35-tool public contract at field granularity. It
 # stores only SHA-256 values, so a startup failure can name the first incompatible
 # public path without copying descriptions or schema content into a daemon log.
 TOOL_SURFACE_FIELD_DIGESTS: dict[str, dict[str, str]] = {
@@ -244,11 +293,11 @@ TOOL_SURFACE_FIELD_DIGESTS: dict[str, dict[str, str]] = {
     "download_papers": {"description": "55835aa00e8c560eee24e32c261f2fa8a5a9fae161b347807f3593de3750f773", "inputSchema": "dfdfa44598021be750138b17c1594d0747e35c589f7b506d8ab6f51b65c2df4c"},
     "find_duplicate_code": {"description": "627e84fb9f79487d91f1dc5b58948a4f69d918e46e4c67e8374f9aaee49eca86", "inputSchema": "c2e57a820aa05c16803f7c7a8ea0fe176677b805712d8f958be4af40be3d09e5"},
     "get_paper_markdown": {"description": "6037380e2cc37f140704a6ff32e367f6be9697adf17a25f7cd9824a63616690a", "inputSchema": "3c04520c801780f33bbed6abf81c9150dec6abd22f73dfae724d074fda929ce1"},
-    "index_code": {"description": "2fa02ebcf34983f374aca8ae2a5e58dfbca29213ec320b4b5eed9f7c3286d6cf", "inputSchema": "7b23667ad1ab4b2e0bdbea2a308b1510854427f738b782d92a1e106cdfeb0a2b"},
+    "index_code": {"description": "03600f332a09e89fab1e2834d4546e5dd0ebf2691fe2d9dc341ba2414e9724d8", "inputSchema": "ee6ae415bbdf74a4eef82a9a11c2c160d917569053d076352f15f5c5ca3e794b"},
     "index_code_status": {"description": "f9e60e4e4251a739f05db66c02eff0ec1c24bafe3eaf36b037e331a8701277ac", "inputSchema": "bc114578d48a2a24e83ffcddea52e26c928129f4b666cac1635072bc6e9c767d"},
     "index_inventory": {"description": "25ffae51c918d5c9e8febb4b345058c4684725007739e3229ba21cab04bcd247", "inputSchema": "527a6ba8df21b10b6ae4f3464ff66c3c6ee6701fb9790136211e35a1b786b122"},
     "index_public_code_sources": {"description": "c61b8a835e64e1871295d9dae77e822ad6b631a627c18511c96d36c196f4bbee", "inputSchema": "d2a24eec796f7c59a73782b1cfa63e2a46b874e97cf71ca8a76561bfe0b8a85e"},
-    "journal_index_dir": {"description": "49d197c402faeee2ee3eae21c8df68da239051c90865e2db09a1810194c174ec", "inputSchema": "9ed52c3d871c0885211751331433045be5ec287fd2ec0016c2b6145e63945c16"},
+    "journal_index_dir": {"description": "ec3f8687a09b1dd6f453b787bf6e38cac61336ff25dc81c9eec78abbf0202044", "inputSchema": "9ed52c3d871c0885211751331433045be5ec287fd2ec0016c2b6145e63945c16"},
     "journal_index_status": {"description": "7c60b6a474792f11f95cd1355b68ebbe5238e6c779becca5398dd972ed6c694e", "inputSchema": "205ba4d6e177fd73ee0decc8643292df7e1a9c9a4acef7bca686a2725141ff3c"},
     "journal_recent": {"description": "36104dc6c8647e59ffd65f983d3fa4f53eb46a7064344807768cbce041296874", "inputSchema": "1e43234390b5678884e769026673a5c5c37437d8b5455bafe5db854cdb397242"},
     "journal_record": {"description": "fe2e1659bb794868cb1c94d62e27f6d537be5d06564f330eb612786e9d4e1052", "inputSchema": "cc6eb675cd5b73903e7a639a7a0c744a7ff7582ce55b9c21ea190f38ef91301d"},
@@ -261,7 +310,7 @@ TOOL_SURFACE_FIELD_DIGESTS: dict[str, dict[str, str]] = {
     "import_public_code_repo": {"description": "2110cfe2425f7122a4411019596d4953b212a6ad091bd8e1e80aafe14f15b197", "inputSchema": "f6264d6b6d1f2f4ef9a8c922de197ad6a601ecf168931ca57ee8b9782e64c93e"},
     "public_code_job_status": {"description": "2aa90fcae95bac19fc22667cd025be259d597f2dc15bc2b65325bdf962209bfb", "inputSchema": "4e1efe6585eae2a3e4f1c116db5693cb3d556c20c2c9fad79ab39878d6301676"},
     "search_code": {"description": "98bbd8a4561e9fdca80123860b9bcd8095612e5c61df0c1232e2a3fb991e7617", "inputSchema": "732257043079481d69ef710c55e7976231c43fa636170d19d898a2119a600b11"},
-    "search_arxiv": {"description": "9b8e34771380de50ade592d6b2fe4dfb2d3d4e0c8722ae3d36507f4fc552b1ce", "inputSchema": "798dd9433de5f4e03c2eb713da0747f26c117c3fd1561b61b9019269fce2c55d"},
+    "search_arxiv": {"description": "055b01afc2d6c9310cfe8cc189972a2c77778db8fce882f4ddba585947974e8f", "inputSchema": "1b6355012cee080e5bc062cd978f076224eba35372fce53d1edd8e8fbe0f2097"},
     "search_papers": {"description": "f85d30462faaa0b4885296f027aea42b6bc9e0bb041a7ae39f8ac7ffe1dd7ad8", "inputSchema": "13d70dca40b2d1f28bb5c6fb7e4e0cb401b163fd2606e7c31518f778af7fd76b"},
     "search_within_paper": {"description": "15ba2eeef040521b7d65591c751dc58be07f7c2a09cc11fc198f55db1e030006", "inputSchema": "19ff2d44d3035a7dc77310806928e04a1cc66503827c5cf16aa20da90ff37c8d"},
     "set_public_code_update_policy": {"description": "1b30096b5383d8af64491d497a3445cc065190b5c442b0aac170c35913e01c14", "inputSchema": "0f8bd3c5f9646f03b65adde61483ab1fc8a5ef64c92fe4b18f47e4df04e614b6"},
@@ -662,6 +711,13 @@ def _compatibility_reason(
     mismatches = _compatibility_mismatches(state, backend_profile)
     if not mismatches:
         return ""
+    if mismatches == ["backend_profile"]:
+        return (
+            "daemon compatibility mismatch for backend_profile; export the same "
+            "RETRIEVAL_API_URL / RETRIEVAL_API_KEY as the running daemon (or run "
+            "retrieval-mcp stop to switch backends — active file watchers will stop "
+            "until re-attached)"
+        )
     return (
         "daemon compatibility mismatch for " + ", ".join(mismatches)
         + "; run retrieval-mcp stop, then retry so the current package can start one daemon"
@@ -891,13 +947,18 @@ def _pid_exists(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name != "nt":
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+        # os.kill(pid, 0) also succeeds for a zombie: the daemon is a child of the shim
+        # that started it, and until that shim reaps it an exited daemon still has a PID.
+        import psutil  # lazy: only the control paths that ask about a PID need it
+
+        if not psutil.pid_exists(pid):
             return False
-        except PermissionError:
+        try:
+            return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            return False
+        except psutil.AccessDenied:
             return True
-        return True
 
     kernel32 = ctypes.windll.kernel32
     handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
@@ -1007,12 +1068,56 @@ def _read_jsonl(stream: Any) -> dict[str, Any]:
     return value
 
 
+_VALID_TOOL_SURFACES = frozenset({"full", "local"})
+_RECV_POLL_SECONDS = 1.0
+
+
+def _recv_jsonl_line(
+    connection: socket.socket,
+    buffer: bytearray,
+    *,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    """Read one JSONL object via raw `recv` with 1 s polls so Ctrl-C works on Windows.
+
+    Using `makefile()` with a socket timeout poisons the BufferedReader on the first
+    timeout (`cannot read from timed out object`). Polling raw `recv` avoids that trap
+    while allowing Ctrl-C interruption even during long synchronous downloads.
+    """
+    while True:
+        newline_index = buffer.find(b"\n")
+        if newline_index != -1:
+            raw_line = bytes(buffer[:newline_index])
+            del buffer[:newline_index + 1]
+            value = json.loads(raw_line.decode("utf-8"))
+            if not isinstance(value, dict):
+                raise ValueError("local Retrieval MCP raw response is not an object")
+            return value
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("local Retrieval MCP raw socket timed out")
+            connection.settimeout(min(_RECV_POLL_SECONDS, remaining))
+        else:
+            connection.settimeout(_RECV_POLL_SECONDS)
+        try:
+            chunk = connection.recv(65536)
+        except socket.timeout:
+            continue
+        if not chunk:
+            raise OSError("local Retrieval MCP raw socket closed before a response")
+        buffer.extend(chunk)
+
+
 def _open_raw_mcp_socket(
     state: DaemonState,
     *,
     timeout: float,
     persistent: bool = True,
+    tool_surface: str = "full",
 ) -> tuple[socket.socket, Any, Any]:
+    if tool_surface not in _VALID_TOOL_SURFACES:
+        raise DaemonControlError(f"unsupported tool_surface {tool_surface!r}")
     connection = socket.create_connection((LOOPBACK_HOST, state.raw_mcp_port_or_default), timeout=timeout)
     reader = connection.makefile("rb")
     writer = connection.makefile("wb")
@@ -1024,9 +1129,15 @@ def _open_raw_mcp_socket(
             # singleton on the other end has no other way to learn it: the bridge
             # below copies MCP JSONL byte-for-byte and never parses a request.
             "client_cwd": os.getcwd(),
+            "tool_surface": tool_surface,
         })
         response = _read_jsonl(reader)
         if response.get("ready") is not True:
+            reason = response.get("reason")
+            if isinstance(reason, str) and reason:
+                raise DaemonControlError(
+                    f"local Retrieval MCP raw socket rejected session ({reason})"
+                )
             raise OSError("local Retrieval MCP raw socket rejected this daemon identity")
         connection.settimeout(None if persistent else timeout)
         return connection, reader, writer
@@ -1477,6 +1588,15 @@ def _launch_windows_wmi_daemon(
     return _WmiLaunchedDaemon(process_id)
 
 
+def _reap_in_background(process: subprocess.Popen) -> None:
+    """Collect the daemon's exit status whenever it comes.
+
+    The daemon outlives the shim that started it by design, so that shim usually keeps
+    running long after the daemon is told to stop; without a wait() the exited daemon
+    would sit as a zombie for as long as the shim lives."""
+    threading.Thread(target=process.wait, name="daemon-reaper", daemon=True).start()
+
+
 def _launch_daemon(runtime_dir: Path, serve_command: Sequence[str], token: str) -> Any:
     runtime_dir = _ensure_private_runtime_dir(runtime_dir)
     log_path = runtime_dir / "daemon.log"
@@ -1510,7 +1630,7 @@ def _launch_daemon(runtime_dir: Path, serve_command: Sequence[str], token: str) 
     else:
         kwargs["start_new_session"] = True
     with _open_private_log(log_path) as log_handle:
-        return subprocess.Popen(
+        process = subprocess.Popen(
             command,
             stdin=subprocess.DEVNULL,
             stdout=log_handle,
@@ -1518,6 +1638,8 @@ def _launch_daemon(runtime_dir: Path, serve_command: Sequence[str], token: str) 
             cwd=os.getcwd(),
             **kwargs,
         )
+    _reap_in_background(process)
+    return process
 
 
 def _ensure_daemon(
@@ -1687,7 +1809,19 @@ def _record_test_shim() -> None:
     _write_json_atomic(path / f"shim-{os.getpid()}.json", record)
 
 
-def _bridge_stdio_to_raw(state: DaemonState) -> None:
+def _write_utf8_stream(stream: Any, text: str) -> None:
+    """Write UTF-8 directly to `.buffer` so redirected Windows pipes never crash on Unicode."""
+    encoded = (text if text.endswith("\n") else text + "\n").encode("utf-8")
+    buffer = getattr(stream, "buffer", None)
+    if buffer is not None:
+        buffer.write(encoded)
+        buffer.flush()
+    else:
+        stream.write(text if text.endswith("\n") else text + "\n")
+        stream.flush()
+
+
+def _bridge_stdio_to_raw(state: DaemonState, *, tool_surface: str = "full") -> None:
     """Copy MCP JSONL between stdio and the daemon's private raw socket.
 
     The command-side process intentionally does not parse MCP messages or import
@@ -1699,6 +1833,7 @@ def _bridge_stdio_to_raw(state: DaemonState) -> None:
         state,
         timeout=STARTUP_TIMEOUT_SECONDS,
         persistent=True,
+        tool_surface=tool_surface,
     )
     write_lock = threading.Lock()
     remote_finished = threading.Event()
@@ -1754,12 +1889,14 @@ def run_stdio_proxy(
     runtime_dir: Path,
     serve_command: Sequence[str],
     backend_default_url: str = DEFAULT_PLUGIN_BACKEND_URL,
+    *,
+    tool_surface: str = "full",
 ) -> int:
     """Autostart/reuse the singleton, then expose its MCP endpoint over stdio."""
     try:
         backend_profile = backend_profile_from_environment(backend_default_url)
         state, _ = _ensure_daemon(runtime_dir, serve_command, backend_profile)
-        _bridge_stdio_to_raw(state)
+        _bridge_stdio_to_raw(state, tool_surface=tool_surface)
         return 0
     except DaemonControlError as exc:
         LOG.error("Retrieval MCP stdio proxy could not ensure local daemon: %s", exc)
@@ -1769,16 +1906,295 @@ def run_stdio_proxy(
         return 1
 
 
+_CODE_JOB_ID_PATTERN = re.compile(r"\bjob\s+([0-9a-f]{8,64})\b")
+_CODE_JOB_STATE_PATTERN = re.compile(r"^Job\s+\S+\s+\[(\w+)\]")
+_TERMINAL_CODE_JOB_STATES = frozenset({"completed", "failed", "cancelled"})
+
+
+def _extract_code_job_id(receipt: str) -> str | None:
+    """Extract the local job_id from an `index_code` started/already-running receipt."""
+    match = _CODE_JOB_ID_PATTERN.search(receipt or "")
+    return match.group(1) if match else None
+
+
+def _extract_code_job_state(status_text: str) -> str | None:
+    """Extract the bracketed overall state from an `index_code_status(job_id=...)` reply."""
+    first_line = (status_text or "").splitlines()[0] if status_text else ""
+    match = _CODE_JOB_STATE_PATTERN.match(first_line.strip())
+    return match.group(1) if match else None
+
+
+def _call_daemon_tool(
+    state: DaemonState,
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    handshake_timeout: float = STARTUP_TIMEOUT_SECONDS,
+) -> tuple[bool, str]:
+    """Execute one MCP tool call over the authenticated raw loopback socket.
+
+    Uses raw `sock.recv` with 1 s polls and no total deadline on `tools/call` so
+    long downloads/deletes finish cleanly while Ctrl-C still interrupts on Windows.
+    Always uses `tool_surface="full"` so one-shot CLI commands never trigger local
+    MCP session watcher-resumption hooks.
+    """
+    connection = socket.create_connection(
+        (LOOPBACK_HOST, state.raw_mcp_port_or_default), timeout=handshake_timeout,
+    )
+    buffer = bytearray()
+
+    def send_frame(obj: dict[str, Any]) -> None:
+        connection.sendall(
+            json.dumps(obj, separators=(",", ":"), ensure_ascii=True).encode("utf-8") + b"\n"
+        )
+
+    def read_for_id(request_id: str, *, deadline: float | None) -> dict[str, Any]:
+        while True:
+            frame = _recv_jsonl_line(connection, buffer, deadline=deadline)
+            if str(frame.get("id")) == request_id:
+                return frame
+
+    try:
+        handshake_deadline = time.monotonic() + handshake_timeout
+        send_frame({
+            "protocol": RAW_PROTOCOL,
+            "instance_token": state.instance_token,
+            "client_cwd": os.getcwd(),
+            "tool_surface": "full",
+        })
+        ack = _recv_jsonl_line(connection, buffer, deadline=handshake_deadline)
+        if ack.get("ready") is not True:
+            reason = ack.get("reason") or "rejected"
+            raise DaemonControlError(f"local Retrieval MCP daemon rejected CLI session ({reason})")
+
+        # Record lightweight shim proof after handshake (no FastMCP/SDK/httpx/anyio).
+        _record_test_shim()
+
+        init_id = f"cli-init-{secrets.token_hex(6)}"
+        send_frame({
+            "jsonrpc": "2.0",
+            "id": init_id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "retrieval-mcp-cli", "version": "1"},
+            },
+        })
+        init_resp = read_for_id(init_id, deadline=handshake_deadline)
+        if "error" in init_resp:
+            err = init_resp["error"]
+            return True, f"MCP initialize error: {err.get('message', err)}"
+        send_frame({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+
+        call_id = f"cli-call-{secrets.token_hex(6)}"
+        send_frame({
+            "jsonrpc": "2.0",
+            "id": call_id,
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": arguments},
+        })
+        call_resp = read_for_id(call_id, deadline=None)
+        if "error" in call_resp:
+            err = call_resp["error"]
+            return True, f"MCP RPC error: {err.get('message', err)}"
+        result = call_resp.get("result") or {}
+        is_error = bool(result.get("isError"))
+        parts = [
+            str(item.get("text", ""))
+            for item in (result.get("content") or [])
+            if isinstance(item, dict) and item.get("type") == "text"
+        ]
+        return is_error, "\n".join(parts)
+    finally:
+        try:
+            connection.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        try:
+            connection.close()
+        except OSError:
+            pass
+
+
 def _parse_control_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="retrieval-mcp",
-        description="Manage the local singleton Retrieval MCP daemon.",
+        description=(
+            "Retrieval MCP stdio proxy, companion --local-only mode (9 local tools "
+            "pairing with remote /mcp), daemon control, and direct local CLI."
+        ),
     )
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument(
+        "--local-only",
+        action="store_true",
+        help="run stdio MCP exposing only the 9 local-disk/watcher tools (pairs with remote /mcp)",
+    )
+    parser.add_argument(
+        "--state-dir",
+        help="per-user runtime directory override",
+    )
+    subparsers = parser.add_subparsers(dest="command")
     for name in ("start", "status", "stop"):
-        command = subparsers.add_parser(name)
-        command.add_argument("--state-dir", help="per-user runtime directory override")
+        command = subparsers.add_parser(name, help=f"{name} the local singleton daemon")
+        command.add_argument(
+            "--state-dir", default=argparse.SUPPRESS, help="per-user runtime directory override",
+        )
+
+    # Direct local CLI subcommands (routed through the singleton daemon so async jobs
+    # and auto-refresh watchers survive after the CLI exits).
+    idx_cmd = subparsers.add_parser("index", help="index a local code/docs repository")
+    idx_cmd.add_argument("repo_root", nargs="?", default=".", help="repository path (default '.')")
+    idx_cmd.add_argument("--incremental", action="store_true", help="re-embed only changed files")
+    idx_cmd.add_argument("--no-gitignore", action="store_true", help="ignore .gitignore rules")
+    idx_cmd.add_argument("--no-refresh", action="store_true", help="disable auto-refresh watcher")
+    idx_cmd.add_argument("--no-docs", action="store_true", help="skip documentation files")
+    idx_cmd.add_argument(
+        "--exclude", dest="exclude_globs", action="append", default=None,
+        help="gitignore-syntax glob to exclude (repeatable)",
+    )
+    idx_cmd.add_argument("--wait", action="store_true", help="poll until the job reaches a terminal state")
+    idx_cmd.add_argument(
+        "--poll-interval", type=float, default=1.0,
+        help="seconds between --wait status polls (default 1.0)",
+    )
+    idx_cmd.add_argument(
+        "--state-dir", default=argparse.SUPPRESS, help="per-user runtime directory override",
+    )
+
+    status_cmd = subparsers.add_parser(
+        "index-status",
+        help="check local code-index jobs or import-... handles",
+    )
+    status_cmd.add_argument("job_id", nargs="?", default=None, help="specific job_id or import handle")
+    status_cmd.add_argument(
+        "--state-dir", default=argparse.SUPPRESS, help="per-user runtime directory override",
+    )
+
+    del_code_cmd = subparsers.add_parser(
+        "delete-code", help="delete one indexed code scope (explicit path required)",
+    )
+    del_code_cmd.add_argument("repo_root", help="directory path of the indexed code scope")
+    del_code_cmd.add_argument(
+        "--state-dir", default=argparse.SUPPRESS, help="per-user runtime directory override",
+    )
+
+    del_docs_cmd = subparsers.add_parser(
+        "delete-docs", help="delete batch-indexed journal docs for one scope (explicit path required)",
+    )
+    del_docs_cmd.add_argument("dir", help="directory path of the indexed docs scope")
+    del_docs_cmd.add_argument(
+        "--state-dir", default=argparse.SUPPRESS, help="per-user runtime directory override",
+    )
+
+    dl_pdf_cmd = subparsers.add_parser("download-pdf", help="download one paper PDF locally")
+    dl_pdf_cmd.add_argument("paper_id", help="canonical paper_id")
+    dl_pdf_cmd.add_argument("--save-path", default=None, help="destination file or directory")
+    dl_pdf_cmd.add_argument("--overwrite", action="store_true", help="overwrite existing file")
+    dl_pdf_cmd.add_argument(
+        "--state-dir", default=argparse.SUPPRESS, help="per-user runtime directory override",
+    )
+
+    dl_cmd = subparsers.add_parser(
+        "download", help="download 1-10 papers (pdf, markdown, or both) locally",
+    )
+    dl_cmd.add_argument("paper_ids", nargs="+", help="1-10 canonical paper_ids (or doc:<id> for markdown)")
+    dl_cmd.add_argument("--save-dir", default=".", help="destination directory (default '.')")
+    dl_cmd.add_argument(
+        "--artifacts", choices=("pdf", "markdown", "both"), default="pdf",
+        help="artifact type to download (default pdf)",
+    )
+    dl_cmd.add_argument("--overwrite", action="store_true", help="overwrite existing files")
+    dl_cmd.add_argument(
+        "--state-dir", default=argparse.SUPPRESS, help="per-user runtime directory override",
+    )
+
+    imp_cmd = subparsers.add_parser(
+        "import-public", help="upload a clean local git clone into the Public Code corpus",
+    )
+    imp_cmd.add_argument("path", help="local git clone (working tree or bare mirror)")
+    imp_cmd.add_argument("--domain", default=None, help="domain for a newly registered source")
+    imp_cmd.add_argument("--source-id", default=None, help="optional source_id override")
+    imp_cmd.add_argument(
+        "--state-dir", default=argparse.SUPPRESS, help="per-user runtime directory override",
+    )
+
     return parser.parse_args(list(argv))
+
+
+def _cli_tool_request(parsed: argparse.Namespace) -> tuple[str, dict[str, Any]]:
+    """Map a parsed CLI subcommand to its canonical `(tool_name, arguments)` pair."""
+    cmd = parsed.command
+    if cmd == "index":
+        args: dict[str, Any] = {
+            "repo_root": parsed.repo_root,
+            "incremental": bool(parsed.incremental),
+            "respect_gitignore": not bool(parsed.no_gitignore),
+            "auto_refresh": not bool(parsed.no_refresh),
+            "docs": not bool(parsed.no_docs),
+        }
+        if parsed.exclude_globs is not None:
+            args["exclude_globs"] = list(parsed.exclude_globs)
+        return "index_code", args
+    if cmd == "index-status":
+        return "index_code_status", ({"job_id": parsed.job_id} if parsed.job_id is not None else {})
+    if cmd == "delete-code":
+        return "delete_code", {"repo_root": parsed.repo_root}
+    if cmd == "delete-docs":
+        return "delete_journal_docs", {"dir": parsed.dir}
+    if cmd == "download-pdf":
+        args = {"paper_id": parsed.paper_id, "overwrite": bool(parsed.overwrite)}
+        if parsed.save_path is not None:
+            args["save_path"] = parsed.save_path
+        return "download_paper_pdf", args
+    if cmd == "download":
+        return "download_papers", {
+            "paper_ids": list(parsed.paper_ids),
+            "save_dir": parsed.save_dir,
+            "artifacts": parsed.artifacts,
+            "overwrite": bool(parsed.overwrite),
+        }
+    if cmd == "import-public":
+        args = {"path": parsed.path}
+        if parsed.domain is not None:
+            args["domain"] = parsed.domain
+        if parsed.source_id is not None:
+            args["source_id"] = parsed.source_id
+        return "import_public_code_repo", args
+    raise AssertionError(f"unhandled CLI tool command {cmd!r}")
+
+
+def _wait_for_code_index_job(
+    state: DaemonState,
+    job_id: str,
+    *,
+    poll_interval: float,
+) -> int:
+    """Poll the SAME daemon for `job_id` until terminal (never spawns a new daemon)."""
+    interval = max(0.1, float(poll_interval))
+    last_printed = ""
+    while True:
+        try:
+            is_error, status_text = _call_daemon_tool(
+                state, "index_code_status", {"job_id": job_id},
+            )
+        except (DaemonControlError, OSError, TimeoutError, ValueError) as exc:
+            _write_utf8_stderr(f"Lost connection to local daemon while waiting for job {job_id}: {exc}")
+            return 1
+        if status_text != last_printed:
+            _write_utf8_stdout(status_text)
+            last_printed = status_text
+        if is_error:
+            return 1
+        job_state = _extract_code_job_state(status_text)
+        if job_state is None:
+            _write_utf8_stderr(
+                f"Could not parse job state from status output for {job_id}; stopping wait."
+            )
+            return 1
+        if job_state in _TERMINAL_CODE_JOB_STATES:
+            return 0 if job_state == "completed" else 1
+        time.sleep(interval)
 
 
 def run_thin_cli(
@@ -1793,15 +2209,32 @@ def run_thin_cli(
             _runtime_dir(None),
             serve_command,
             backend_default_url,
+            tool_surface="full",
         )
     parsed = _parse_control_args(argv)
-    runtime_dir = _ensure_private_runtime_dir(_runtime_dir(parsed.state_dir))
+    if parsed.command is None:
+        return run_stdio_proxy(
+            _runtime_dir(parsed.state_dir),
+            serve_command,
+            backend_default_url,
+            tool_surface="local" if parsed.local_only else "full",
+        )
+    if parsed.local_only:
+        _write_utf8_stderr("--local-only applies only to stdio MCP mode, not subcommands.")
+        return 2
+    if parsed.command == "index" and (
+        not (parsed.poll_interval > 0) or parsed.poll_interval != parsed.poll_interval
+        or parsed.poll_interval == float("inf")
+    ):
+        _write_utf8_stderr("--poll-interval must be a finite positive number of seconds.")
+        return 2
+    runtime_dir = _ensure_private_runtime_dir(_runtime_dir(getattr(parsed, "state_dir", None)))
     # ``stop`` authenticates the persisted daemon token and must remain usable
     # even if a caller has since supplied an invalid or different backend URL.
     # It is the explicit migration boundary for a profile mismatch.
     backend_profile = (
         backend_profile_from_environment(backend_default_url)
-        if parsed.command in {"start", "status"}
+        if parsed.command != "stop"
         else None
     )
     if parsed.command == "start":
@@ -1833,7 +2266,33 @@ def run_thin_cli(
         code, payload = _stop_daemon(runtime_dir)
         _emit(payload)
         return code
-    raise AssertionError(f"unhandled control command {parsed.command!r}")
+
+    # Direct local CLI subcommands -> singleton daemon tools/call
+    tool_name, arguments = _cli_tool_request(parsed)
+    try:
+        state, _ = _ensure_daemon(runtime_dir, serve_command, backend_profile)
+        is_error, output_text = _call_daemon_tool(state, tool_name, arguments)
+        if is_error:
+            _write_utf8_stderr(output_text)
+            return 1
+        _write_utf8_stdout(output_text)
+        if parsed.command == "index" and parsed.wait:
+            job_id = _extract_code_job_id(output_text)
+            if not job_id:
+                _write_utf8_stderr("No job_id found in index_code response; cannot wait.")
+                return 1
+            return _wait_for_code_index_job(
+                state, job_id, poll_interval=parsed.poll_interval,
+            )
+        return 0
+    except KeyboardInterrupt:
+        _write_utf8_stderr(
+            "Interrupted; work already accepted by the daemon continues in the background."
+        )
+        return 130
+    except (DaemonControlError, OSError, TimeoutError, ValueError) as exc:
+        _write_utf8_stderr(f"retrieval-mcp {parsed.command} failed: {exc}")
+        return 1
 
 
 async def _write_socket_jsonl(writer: asyncio.StreamWriter, value: dict[str, Any]) -> None:
@@ -1924,6 +2383,8 @@ async def _handle_raw_mcp_connection(
     writer: asyncio.StreamWriter,
     *,
     mcp: Any,
+    local_mcp: Any = None,
+    on_local_session_start: Callable[[], None] | None = None,
     state: DaemonState,
     server_holder: dict[str, Any],
 ) -> None:
@@ -1975,6 +2436,18 @@ async def _handle_raw_mcp_connection(
         if protocol != RAW_PROTOCOL or server_holder.get("http_ready") is not True:
             await _write_socket_jsonl(writer, {"ready": False})
             return
+
+        tool_surface = envelope.get("tool_surface", "full")
+        if tool_surface == "full":
+            target_mcp = mcp
+        elif tool_surface == "local" and local_mcp is not None:
+            target_mcp = local_mcp
+        else:
+            await _write_socket_jsonl(
+                writer, {"ready": False, "reason": "unsupported_tool_surface"},
+            )
+            return
+
         await _write_socket_jsonl(writer, {"ready": True})
         # Bind the caller's directory before the SDK runs a single tool.  Every
         # request task the session spawns inherits a copy of this context, so
@@ -1982,7 +2455,12 @@ async def _handle_raw_mcp_connection(
         supplied_cwd = envelope.get("client_cwd")
         bound = CLIENT_CWD.set(supplied_cwd if isinstance(supplied_cwd, str) and supplied_cwd else None)
         try:
-            await _serve_raw_mcp_session(reader, writer, mcp)
+            if tool_surface == "local" and callable(on_local_session_start):
+                try:
+                    on_local_session_start()
+                except Exception:  # noqa: BLE001 - watcher resume is best-effort
+                    LOG.exception("Retrieval MCP local session watcher resume failed")
+            await _serve_raw_mcp_session(reader, writer, target_mcp)
         finally:
             CLIENT_CWD.reset(bound)
     except (ConnectionError, OSError, asyncio.TimeoutError):
@@ -2005,6 +2483,7 @@ def serve_daemon(
     runtime_dir: Path,
     instance_token: str,
     backend_default_url: str = DEFAULT_PLUGIN_BACKEND_URL,
+    on_local_session_start: Callable[[], None] | None = None,
 ) -> int:
     """Run the full FastMCP tool server as the one authenticated local daemon."""
     if len(instance_token) < 16:
@@ -2028,6 +2507,21 @@ def serve_daemon(
             f"(expected_digest={TOOL_SURFACE_DIGEST}, actual_digest={registered_digest}, "
             f"first_diff_path={first_diff_path})"
         )
+    local_mcp: Any = None
+    if hasattr(mcp, "_tool_manager"):
+        local_mcp = build_local_mcp(mcp)
+        local_tools = asyncio.run(local_mcp.list_tools())
+        local_names = frozenset(tool.name for tool in local_tools)
+        if local_names != LOCAL_TOOL_SURFACE_NAMES:
+            raise DaemonControlError(
+                "Retrieval MCP local-only surface mismatch; refusing to start daemon"
+            )
+        local_digests = tool_surface_field_digests(local_tools)
+        for name in sorted(LOCAL_TOOL_SURFACE_NAMES):
+            if local_digests.get(name) != TOOL_SURFACE_FIELD_DIGESTS.get(name):
+                raise DaemonControlError(
+                    f"Retrieval MCP local-only tool schema drift in {name!r}"
+                )
     port = _daemon_port()
     package_version, protocol_schema, tool_surface_digest = _local_compatibility()
     backend_profile = backend_profile_from_environment(backend_default_url)
@@ -2137,6 +2631,8 @@ def serve_daemon(
                         reader,
                         writer,
                         mcp=mcp,
+                        local_mcp=local_mcp,
+                        on_local_session_start=on_local_session_start,
                         state=state,
                         server_holder=server_holder,
                     )
