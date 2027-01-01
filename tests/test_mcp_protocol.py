@@ -28,7 +28,7 @@ from mcp_plugin import retrieval_mcp_daemon as daemon
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-# 10 paper + 5 ACE + 6 journal/inventory + 7 private Code KB + 7 public-code tools.
+# 10 paper + 5 ACE + 6 journal/inventory + 7 private Code KB + 7 public-code + 7 intelligence tools.
 EXPECTED_TOOLS = {
     "search_papers", "search_arxiv", "search_within_paper", "match_document", "match_paper",
     "match_paper_status",
@@ -43,6 +43,9 @@ EXPECTED_TOOLS = {
     "list_public_code_sources", "add_public_code_source", "check_public_code_updates",
     "index_public_code_sources", "set_public_code_update_policy",
     "public_code_job_status", "import_public_code_repo",
+    "match_code_to_papers", "check_review_pitfalls", "research_radar",
+    "manage_research_radar", "find_oss_reference", "find_untested_code",
+    "analyze_code_health",
 }
 
 
