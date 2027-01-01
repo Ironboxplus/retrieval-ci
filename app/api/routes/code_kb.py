@@ -21,6 +21,16 @@ from app.api.identity import resolve_admin, resolve_owner
 from app.api.routes.public_code import _run_service as _run_public_code_service
 from app.services.code_federation import CodeFederationCandidate, fuse_code_hits
 from app.services.code_kb import get_code_kb_service
+from app.services.code_kb.analysis_store import claim_scope_notice
+from app.services.code_kb.scope_access import (
+    PrivateScopeDecision,
+    durable_completed_snapshot_available as _sa_durable_completed_snapshot_available,
+    durable_scope_visibility as _sa_durable_scope_visibility,
+    incomplete_scope_projects as _sa_incomplete_scope_projects,
+    private_scope_decision as _sa_private_scope_decision,
+    resolve_indexed_ancestor as _sa_resolve_indexed_ancestor,
+    scope_aliases as _sa_scope_aliases,
+)
 from app.services.code_kb.jobs import (
     CodeIndexJob,
     CodeIndexJobAlreadyEnded,
@@ -33,7 +43,7 @@ from app.services.index_audit import (
     emit_index_audit,
     push_index_audit_bg,
 )
-from app.services.index_catalog.service import get_index_catalog_service
+from app.services.index_catalog.service import ResolvedScope, get_index_catalog_service
 from app.services.public_code import get_public_code_search_service
 from app.services.public_code.search_service import PublicCodeSearchRequest
 from app.services.scope_paths import canonicalize_scope_path, is_windows_scope
@@ -166,16 +176,11 @@ def _durable_completed_snapshot_available(
     projects: list[str],
 ) -> bool:
     """Use catalog evidence after a queue/history restart, failing conservatively."""
-    try:
-        catalog = get_index_catalog_service()
-        checker = getattr(catalog, "has_completed_code_scope", None)
-        return bool(checker and any(
-            checker(owner_user_id=owner_user_id, project=project)
-            for project in projects
-        ))
-    except Exception:  # noqa: BLE001 - a catalog outage must not expose partial vectors
-        logger.warning("code search could not verify previous completed scope snapshot")
-        return False
+    return _sa_durable_completed_snapshot_available(
+        owner_user_id=owner_user_id,
+        projects=projects,
+        catalog_getter=get_index_catalog_service,
+    )
 
 
 def _durable_scope_visibility(
@@ -184,14 +189,11 @@ def _durable_scope_visibility(
     projects: list[str],
 ) -> dict | None:
     """Read the SQLite visibility marker without exposing a vector partial on failure."""
-    try:
-        catalog = get_index_catalog_service()
-        getter = getattr(catalog, "code_scope_visibility", None)
-        return getter(owner_user_id=owner_user_id, projects=projects) if getter else None
-    except Exception:  # noqa: BLE001 - a marker read failure is handled fail-closed by caller
-        logger.warning("code search could not read durable scope visibility")
-        return {"state": "unavailable",
-                "previous_completed_snapshot_available": False}
+    return _sa_durable_scope_visibility(
+        owner_user_id=owner_user_id,
+        projects=projects,
+        catalog_getter=get_index_catalog_service,
+    )
 
 
 def _active_scopes_have_completed_snapshot(*, owner: str, queue) -> bool:
@@ -291,7 +293,14 @@ async def list_index_jobs(
 
 
 @router.get("/jobs/{job_id}", response_model=CodeIndexJobOut)
-async def get_index_job(job_id: str, request: Request, user_id: str | None = _UserId):
+async def get_index_job(
+    job_id: str, request: Request, user_id: str | None = _UserId,
+    scope_notice: bool = Query(
+        default=False,
+        description="Also claim and return the scope's undelivered analysis summary. "
+                    "Off by default: a client's own progress polling must not consume a "
+                    "message meant for a person."),
+):
     """Progress of one index job (404 for unknown or another owner's job)."""
     owner = resolve_owner(request, user_id)
     # A poll is read-only.  Do not construct a Qdrant-backed queue/worker merely to
@@ -300,7 +309,12 @@ async def get_index_job(job_id: str, request: Request, user_id: str | None = _Us
     job = queue.get(job_id, owner_user_id=owner) if queue is not None else None
     if job is None:
         raise HTTPException(status_code=404, detail="job not found")
-    return _job_out(job)
+    out = _job_out(job)
+    if scope_notice:
+        notice = await asyncio.to_thread(claim_scope_notice, owner, job.project)
+        if notice:
+            out = out.model_copy(update={"scope_notice": notice})
+    return out
 
 
 @router.post("/jobs/{job_id}/cancel", response_model=CodeIndexJobOut)
@@ -338,86 +352,39 @@ async def cancel_index_job(job_id: str, request: Request, user_id: str | None = 
     return _job_out(job)
 
 
-@dataclasses.dataclass(frozen=True)
-class PrivateScopeDecision:
-    """Can ONE scope (its canonical spelling plus Windows-case aliases) be searched
-    right now? Extracted (W-federated-search A1, revision R1) from the single-project
-    branch of ``_run_private_code_search`` so federated-search's per-scope exclusion
-    (decision 10) applies the IDENTICAL rule instead of a parallel re-implementation
-    that could drift from it."""
-    allowed: bool
-    active_job_id: str | None = None
-    previous_completed_snapshot_available: bool | None = None
-    mutation_started: bool = False
-    recovery_required: bool = False
-    catalog_unavailable: bool = False
-    # Only meaningful when allowed=True: a newer job is preparing but the previous
-    # completed snapshot is still safe to serve (mirrors the single-scope route's
-    # existing "serve stale, note it" behaviour).
-    allowed_with_newer_job: bool = False
-    newer_job_active_id: str | None = None
-
-    @property
-    def scope_snapshot_state(self) -> str:
-        """The state label a withheld response for this scope would carry."""
-        if self.catalog_unavailable:
-            return "unavailable"
-        if self.recovery_required:
-            return "recovery_required"
-        return "preparing"
-
-
 def _private_scope_decision(
     *, owner: str, projects: list[str], queue,
 ) -> PrivateScopeDecision:
     """Judge one scope. Must be called inside the caller's ``service.scope_snapshot``
-    fence, exactly like the branch this was extracted from."""
-    durable = _durable_scope_visibility(owner_user_id=owner, projects=projects)
-    state = queue.scope_search_state(
-        owner_user_id=owner, projects=projects) if queue is not None else None
-
-    # A live process can retain an unsafe scope even if SQLite accepted the original
-    # preparing marker but rejected its recovery upgrade. Prefer that stronger local
-    # state so clients never poll the failed receipt.
-    if state is not None and getattr(state, "recovery_required", False):
-        return PrivateScopeDecision(
-            allowed=False,
-            previous_completed_snapshot_available=bool(
-                state.previous_completed_snapshot_available),
-            mutation_started=True,
-            recovery_required=True,
-        )
-    if durable is not None and durable.get("state") != "completed":
-        durable_state = str(durable.get("state") or "preparing")
-        return PrivateScopeDecision(
-            allowed=False,
-            active_job_id=(str(durable["job_id"])
-                            if durable_state == "preparing" and durable.get("job_id") else None),
-            previous_completed_snapshot_available=bool(
-                durable.get("previous_completed_snapshot_available")),
-            mutation_started=True,
-            recovery_required=(durable_state == "recovery_required"),
-            catalog_unavailable=(durable_state == "unavailable"),
-        )
-    if state is None:
-        return PrivateScopeDecision(allowed=True)
-
-    prior_completed = bool(state.previous_completed_snapshot_available)
-    if not prior_completed:
-        prior_completed = _durable_completed_snapshot_available(
-            owner_user_id=owner, projects=projects)
-    if (state.mutation_started or getattr(state, "recovery_required", False)
-            or not prior_completed):
-        return PrivateScopeDecision(
-            allowed=False,
-            active_job_id=state.active_job_id,
-            previous_completed_snapshot_available=prior_completed,
-            mutation_started=state.mutation_started,
-            recovery_required=bool(getattr(state, "recovery_required", False)),
-        )
-    return PrivateScopeDecision(
-        allowed=True, allowed_with_newer_job=True, newer_job_active_id=state.active_job_id,
+    fence, delegating to ``app.services.code_kb.scope_access`` while preserving route
+    monkeypatch seams."""
+    return _sa_private_scope_decision(
+        owner=owner,
+        projects=projects,
+        queue=queue,
+        catalog_getter=get_index_catalog_service,
     )
+
+
+def _resolve_indexed_ancestor(
+    *, owner: str, project: str | None, aliases: list[str] | None,
+) -> ResolvedScope | None:
+    """The indexed ancestor that covers a requested directory nobody indexed, if any."""
+    return _sa_resolve_indexed_ancestor(
+        owner=owner,
+        project=project,
+        aliases=aliases,
+        catalog_getter=get_index_catalog_service,
+    )
+
+
+def _with_resolved_scope(
+    response: CodeSearchResponse, resolved: ResolvedScope | None,
+) -> CodeSearchResponse:
+    if resolved is None:
+        return response
+    return response.model_copy(update={
+        "resolved_scope": resolved.scope, "resolved_path_prefix": resolved.path_prefix})
 
 
 def _run_private_code_search(body: CodeSearchRequest, owner: str) -> CodeSearchResponse:
@@ -436,13 +403,39 @@ def _run_private_code_search(body: CodeSearchRequest, owner: str) -> CodeSearchR
             logger.exception(
                 "code search scope-alias lookup failed for project=%s", body.project)
             aliases = [body.project]
+    resolved = _resolve_indexed_ancestor(owner=owner, project=body.project, aliases=aliases)
+    if resolved is not None:
+        # Everything below (visibility fence, withheld state, vector filter) must judge the
+        # scope that actually holds the vectors, not the directory the caller named.
+        body = body.model_copy(update={"project": resolved.scope})
+        aliases = resolved.aliases if is_windows_scope(resolved.scope) else None
+    response = _with_resolved_scope(
+        _search_private_scope(
+            body, owner, aliases=aliases,
+            path_prefix=resolved.path_prefix if resolved is not None else None),
+        resolved)
+    # body.project is the scope that holds the vectors (the resolved ancestor when a
+    # subdirectory was redirected). A withheld scope shows no results, so it does not
+    # spend the one delivery either.
+    if response.scope_snapshot_state == "completed":
+        notice = claim_scope_notice(owner, body.project)
+        if notice:
+            return response.model_copy(update={"scope_notice": notice})
+    return response
+
+
+def _search_private_scope(
+    body: CodeSearchRequest, owner: str, *, aliases: list[str] | None,
+    path_prefix: str | None,
+) -> CodeSearchResponse:
     service = get_code_kb_service()
     # Keep the base service contract unchanged for ordinary POSIX / unscoped
     # searches. Only Windows scopes need the legacy-case compatibility extension.
     def invoke_search() -> CodeSearchResponse:
+        extra = {"path_prefix": path_prefix} if path_prefix else {}
         if aliases is None:
-            return service.search(body, owner_user_id=owner)
-        return service.search(body, owner_user_id=owner, project_aliases=aliases)
+            return service.search(body, owner_user_id=owner, **extra)
+        return service.search(body, owner_user_id=owner, project_aliases=aliases, **extra)
 
     # Code KB mutates Qdrant scopes in place.  Take the owner fence BEFORE looking at
     # queue state: a pre-fence ``None`` can race a writer that immediately starts a
@@ -550,42 +543,16 @@ def _federated_pool(top_k: int) -> int:
 
 def _scope_aliases(*, owner: str, project: str) -> list[str]:
     """The canonical spelling plus any Windows-case aliases the catalog knows about."""
-    canonical = canonicalize_scope_path(project)
-    if not is_windows_scope(canonical):
-        return [canonical]
-    try:
-        return get_index_catalog_service().equivalent_project_scopes(
-            owner_user_id=owner, project=canonical, kind="code")
-    except Exception:  # noqa: BLE001 - preserve search availability on catalog outage
-        logger.exception(
-            "federated code search scope-alias lookup failed for project=%s", canonical)
-        return [canonical]
+    return _sa_scope_aliases(
+        owner=owner, project=project, catalog_getter=get_index_catalog_service,
+    )
 
 
 def _incomplete_scope_projects(*, owner_user_id: str, queue) -> list[str] | None:
-    """Candidate incomplete scopes for owner-wide decision-10 discovery.
-
-    ``None`` means the durable catalog read itself failed: the caller must fail the
-    WHOLE private leg closed then (an unreadable catalog means we cannot know which
-    scopes would need excluding). A successful read returns a (possibly empty) list,
-    which is NOT the same thing.
-    """
-    try:
-        catalog = get_index_catalog_service()
-        lister = getattr(catalog, "list_incomplete_code_scopes", None)
-        rows = lister(owner_user_id=owner_user_id) if lister else []
-    except Exception:  # noqa: BLE001 - fail the whole leg closed; see docstring
-        logger.warning("federated code search could not list incomplete code scopes")
-        return None
-    candidates = {row["project"] for row in rows if row.get("project")}
-    if queue is not None:
-        try:
-            inventory = queue.inventory_scope_states(owner_user_id=owner_user_id)
-        except Exception:  # noqa: BLE001 - the in-memory queue is best-effort evidence
-            logger.exception("federated code search could not read in-flight scope states")
-        else:
-            candidates.update(key[2] for key in inventory)
-    return sorted(candidates)
+    """Candidate incomplete scopes for owner-wide decision-10 discovery."""
+    return _sa_incomplete_scope_projects(
+        owner_user_id=owner_user_id, queue=queue, catalog_getter=get_index_catalog_service,
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -596,6 +563,11 @@ class FederatedPrivatePlan:
     excluded_projects: list[str] | None
     excluded_scopes: list[dict]
     searched_projects: list[str]
+    # Requested directories that had no index of their own: (ancestor scope spellings,
+    # path prefix below it). Each needs its own query because a prefix is per scope.
+    prefixed_groups: tuple[tuple[tuple[str, ...], str], ...] = ()
+    # True when every requested scope is a prefixed group (nothing for the plain query).
+    only_prefixed: bool = False
 
 
 def _plan_federated_private_scopes(
@@ -608,10 +580,17 @@ def _plan_federated_private_scopes(
 
     if body.projects:
         included_groups: list[list[str]] = []
+        prefixed_groups: list[tuple[tuple[str, ...], str]] = []
         for raw in body.projects:
             aliases = _scope_aliases(owner=owner, project=raw)
+            resolved = _resolve_indexed_ancestor(owner=owner, project=raw, aliases=aliases)
+            if resolved is not None:
+                # Judge the scope that holds the vectors, exactly like a plain request.
+                aliases = list(resolved.aliases)
             decision = _private_scope_decision(owner=owner, projects=aliases, queue=queue)
-            if decision.allowed:
+            if decision.allowed and resolved is not None:
+                prefixed_groups.append((tuple(aliases), resolved.path_prefix))
+            elif decision.allowed:
                 included_groups.append(aliases)
             else:
                 excluded_scopes.append({
@@ -619,7 +598,7 @@ def _plan_federated_private_scopes(
                     "state": decision.scope_snapshot_state,
                     "active_index_job_id": decision.active_job_id,
                 })
-        if not included_groups:
+        if not included_groups and not prefixed_groups:
             # Every requested scope is withheld: report the first one's state rather
             # than the "completed" default, which would read as a genuine no-match.
             return FederatedPrivatePlan(
@@ -638,9 +617,11 @@ def _plan_federated_private_scopes(
             )
         flat = list(dict.fromkeys(p for group in included_groups for p in group))
         return FederatedPrivatePlan(
-            withheld=None, project=flat[0], project_aliases=(flat[1:] or None),
+            withheld=None, project=(flat[0] if flat else None),
+            project_aliases=(flat[1:] or None),
             excluded_projects=None, excluded_scopes=excluded_scopes,
             searched_projects=list(body.projects),
+            prefixed_groups=tuple(prefixed_groups), only_prefixed=not flat,
         )
 
     # body.projects == []: search everything the owner has, excluding individually
@@ -680,6 +661,25 @@ def _plan_federated_private_scopes(
     )
 
 
+def _merge_private_responses(
+    responses: list[CodeSearchResponse], pool: int,
+) -> CodeSearchResponse:
+    """One response from the per-scope-group searches of the private leg.
+
+    Every group embeds the same query in the same mode, so their scores are comparable
+    and a plain best-first merge keeps the pool's strongest candidates."""
+    if len(responses) == 1:
+        return responses[0]
+    hits = sorted(
+        (hit for response in responses for hit in response.hits),
+        key=lambda hit: hit.score, reverse=True)[:pool]
+    notices = [response.notice for response in responses if response.notice]
+    return responses[0].model_copy(update={
+        "hits": hits, "total": len(hits),
+        "notice": " ".join(dict.fromkeys(notices)) or None,
+    })
+
+
 def _run_federated_private_leg(
     body: FederatedCodeSearchRequest, owner: str, *, pool: int,
 ) -> tuple[CodeSearchResponse, list[dict], list[str]]:
@@ -693,16 +693,17 @@ def _run_federated_private_leg(
 
     def do_search(
         *, project: str | None, project_aliases: list[str] | None,
-        excluded_projects: list[str] | None,
+        excluded_projects: list[str] | None, path_prefix: str | None = None,
     ) -> CodeSearchResponse:
         request = CodeSearchRequest(
             query=body.query, project=project, top_k=pool, mode=body.mode,
             rerank=False, language=body.language, path_glob=body.path_glob,
             max_per_file=body.max_per_file,
         )
+        extra = {"path_prefix": path_prefix} if path_prefix else {}
         return service.search(
             request, owner_user_id=owner, project_aliases=project_aliases,
-            excluded_projects=excluded_projects,
+            excluded_projects=excluded_projects, **extra,
         )
 
     if not hasattr(service, "scope_snapshot"):
@@ -717,11 +718,18 @@ def _run_federated_private_leg(
         plan = _plan_federated_private_scopes(owner=owner, body=body, queue=queue)
         if plan.withheld is not None:
             return plan.withheld, plan.excluded_scopes, plan.searched_projects
-        response = do_search(
-            project=plan.project, project_aliases=plan.project_aliases,
-            excluded_projects=plan.excluded_projects,
-        )
-        return response, plan.excluded_scopes, plan.searched_projects
+        responses = []
+        if not plan.only_prefixed:
+            responses.append(do_search(
+                project=plan.project, project_aliases=plan.project_aliases,
+                excluded_projects=plan.excluded_projects))
+        for aliases, prefix in plan.prefixed_groups:
+            responses.append(do_search(
+                project=aliases[0], project_aliases=(list(aliases[1:]) or None),
+                excluded_projects=None, path_prefix=prefix))
+        return (
+            _merge_private_responses(responses, pool),
+            plan.excluded_scopes, plan.searched_projects)
 
 
 def _private_candidates(response: CodeSearchResponse) -> list[CodeFederationCandidate]:
