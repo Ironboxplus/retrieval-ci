@@ -47,6 +47,10 @@ DEFAULT_EXCLUDE_GLOBS: tuple[str, ...] = (
     "dist/",
     "*.min.js",
     "*.lock",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "npm-shrinkwrap.json",
+    "bun.lockb",
 )
 
 

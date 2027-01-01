@@ -3,7 +3,7 @@
 """
 from sqlalchemy import (
     Boolean, Column, Integer, String, Text, DateTime, ForeignKey, Enum, JSON,
-    Float, UniqueConstraint, Index
+    Float, UniqueConstraint, Index, desc, text
 )
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -188,6 +188,22 @@ for _index in list(JournalProject.__table__.indexes):
 class JournalEntry(Base):
     """Append-only ACE journal entry."""
     __tablename__ = "journal_entries"
+    __table_args__ = (
+        # A scope's live docs (JournalRepository._scoped_live_docs). With only the
+        # single-column indexes and no sqlite_stat1, a slug IN list of three or more
+        # spellings made the planner walk every doc of every project via source_kind.
+        Index("ix_journal_entries_project_kind", "project_id", "source_kind", "deleted_at"),
+        # Single-scope journal_recent (list_entries ORDER BY created_at DESC, id DESC
+        # WHERE deleted_at IS NULL): serves newest live entries in index order without
+        # a TEMP B-TREE sort.
+        Index(
+            "ix_journal_entries_project_live_created",
+            "project_id",
+            desc("created_at"),
+            desc("id"),
+            sqlite_where=text("deleted_at IS NULL"),
+        ),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     entry_id = Column(String(100), nullable=False, unique=True, index=True, comment="稳定 entry id")
@@ -261,6 +277,35 @@ class JournalChunk(Base):
         return f"<JournalChunk(chunk_id='{self.chunk_id}', entry_id='{self.entry_id}', level={self.level})>"
 
 
+# Stored rel_path spellings whose normalised identity differs from the stored string
+# (app.services.scope_paths.stored_relative_path_identity): a leading ``/`` or ``./``,
+# ``//``, ``/./``, a trailing ``/.`` and backslashes.
+CATALOG_LEGACY_PATH_SQL = (
+    "(instr(rel_path,'//')>0 OR instr(rel_path,'/./')>0 OR instr(rel_path,char(92))>0 "
+    "OR substr(rel_path,1,2)='./' OR substr(rel_path,1,1)='/' OR substr(rel_path,-2)='/.')"
+)
+# The only non-ASCII characters whose ``str.casefold()`` contains an ASCII letter (sharp s,
+# long s, Kelvin sign, the fi/fl ligatures, ...). SQLite ``lower()`` cannot fold them, so a
+# case-insensitive range over ``lower(rel_path)`` would miss such a row; a test pins this
+# tuple to the interpreter's Unicode tables.
+CASEFOLD_TO_ASCII_CODEPOINTS = (
+    223, 304, 329, 383, 496, 7830, 7831, 7832, 7833, 7834, 7838, 8490,
+    64256, 64257, 64258, 64259, 64260, 64261, 64262,
+)
+def _folding_glob_sql(column: str) -> str:
+    return (
+        f"({column} GLOB '*[' || char("
+        + ",".join(str(code) for code in CASEFOLD_TO_ASCII_CODEPOINTS)
+        + ") || ']*')"
+    )
+
+
+CATALOG_FOLDING_PATH_SQL = _folding_glob_sql("rel_path")
+# The same test on a scope name: a stored spelling such as ``E:/Straße`` equals the
+# canonical ``E:/strasse`` only by Python's casefold, never by ``lower(project)``.
+CATALOG_FOLDING_PROJECT_SQL = _folding_glob_sql("project")
+
+
 class IndexCatalog(Base):
     """Structured registry of *what a user indexed, where*.
 
@@ -277,6 +322,62 @@ class IndexCatalog(Base):
             name="uq_index_catalog_file",
         ),
         Index("ix_index_catalog_scope", "owner_user_id", "host", "project"),
+        # list_projects(): covering, so the owner's DISTINCT project list is read from the
+        # index alone instead of visiting every file row of the owner.
+        # Also created for existing DBs in core/db/database.py::_apply_idempotent_migrations.
+        Index("ix_index_catalog_owner_projects", "owner_user_id", "host", "project",
+              "root_dir", "kind", "deleted_at"),
+        # report_files() on a Windows scope finds the row of a reported path by
+        # case-folded identity; the expression must match the repository query verbatim.
+        Index("ix_index_catalog_scope_lower_path", "owner_user_id", "host", "project",
+              text("lower(rel_path)")),
+        # Search-time path selection (IndexCatalogRepository.matching_code_paths): one
+        # scope's live code files below a directory is an equality prefix plus a range
+        # over rel_path (case-sensitive scopes) or lower(rel_path) (Windows scopes), read
+        # from the index alone. Created for existing DBs by
+        # core/db/database.py::_apply_idempotent_migrations from these same definitions.
+        Index("ix_index_catalog_code_scope_path", "owner_user_id", "kind", "deleted_at",
+              "project", "rel_path", "chunk_count"),
+        # The same range across every scope of the owner (project=None searches). Already
+        # installed on production by scripts/ensure_code_search_path_index.py; the columns
+        # must stay identical to that script's.
+        Index("ix_index_catalog_code_path_lookup", "owner_user_id", "kind", "deleted_at",
+              "rel_path", "project", "chunk_count"),
+        Index("ix_index_catalog_code_scope_lower_path", "owner_user_id", "kind",
+              "deleted_at", "project", text("lower(rel_path)"), "rel_path", "chunk_count"),
+        # Rows whose stored path a range cannot bound: legacy spellings that normalise
+        # into a different path, and names that only case-fold into ASCII. The index holds
+        # just those rows (normally none), so the lookup is a probe, not a scan. The query
+        # must repeat CATALOG_LEGACY_PATH_SQL / CATALOG_FOLDING_PATH_SQL verbatim for
+        # SQLite to use it.
+        Index("ix_index_catalog_code_odd_path", "owner_user_id", "kind", "deleted_at",
+              "project", "rel_path", "chunk_count",
+              sqlite_where=text(f"{CATALOG_LEGACY_PATH_SQL} OR {CATALOG_FOLDING_PATH_SQL}")),
+        # The same rows in ix_index_catalog_code_path_lookup's column order, for a probe
+        # that names no scope: only an index shaped like the owner-wide range lets SQLite
+        # prefer it over reading that range's every row.
+        Index("ix_index_catalog_code_odd_path_any_scope", "owner_user_id", "kind",
+              "deleted_at", "rel_path", "project", "chunk_count",
+              sqlite_where=text(f"{CATALOG_LEGACY_PATH_SQL} OR {CATALOG_FOLDING_PATH_SQL}")),
+        # The spellings of one scope that differ only by case (IndexCatalogService.
+        # equivalent_project_scopes): a Windows scope is one equality prefix on
+        # lower(project), so the rows read are that scope's alone, not the owner's whole
+        # catalog. Live rows only, matching the query's ``deleted_at IS NULL``.
+        Index("ix_index_catalog_live_project_fold", "owner_user_id", "kind",
+              text("lower(project)"), "project",
+              sqlite_where=text("deleted_at IS NULL")),
+        # Live scope names lower() cannot fold into their canonical spelling (see
+        # CATALOG_FOLDING_PROJECT_SQL); normally empty, so the lookup is a probe.
+        Index("ix_index_catalog_live_odd_project", "owner_user_id", "kind", "project",
+              sqlite_where=text(f"deleted_at IS NULL AND {CATALOG_FOLDING_PROJECT_SQL}")),
+        # The compact inventory summary (IndexCatalogRepository.aggregate_inventory): the
+        # per-(owner, host, project, kind) count/chunk sum/newest stamp is one read of this
+        # index, and a group's freshest file is a seek (equality on every column up to
+        # indexed_at, smallest rel_path next). Without it the summary read every live row
+        # through a non-covering index and sorted them all: 5.5 s on a 583K-row catalog.
+        Index("ix_index_catalog_live_summary", "owner_user_id", "host", "project", "kind",
+              "indexed_at", "rel_path", "chunk_count",
+              sqlite_where=text("deleted_at IS NULL")),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -294,6 +395,11 @@ class IndexCatalog(Base):
     metadata_json = Column(JSON, nullable=True, comment="扩展元数据")
     indexed_at = Column(DateTime, server_default=func.now(), onupdate=func.now(), comment="最近索引时间")
     deleted_at = Column(DateTime, nullable=True, index=True, comment="软删除时间")
+    # Set by IndexCatalogRepository.report_files only when the file is new, its content_hash
+    # differs from the stored row, or the row was soft-deleted. indexed_at moves on every
+    # report, so it cannot say "this file changed". NULL = not changed since the column
+    # was added (ALTER TABLE ADD COLUMN, no backfill).
+    content_changed_at = Column(DateTime, nullable=True, comment="内容最近一次变化时间")
     created_at = Column(DateTime, server_default=func.now(), comment="首次登记时间")
 
     def __repr__(self):
@@ -323,7 +429,9 @@ class IndexScopePolicy(Base):
     auto_refresh = Column(Integer, nullable=False, default=1)
     respect_gitignore = Column(Integer, nullable=False, default=1)
     exclude_globs_json = Column(JSON, nullable=True)
-    min_check_interval_s = Column(Integer, nullable=False, default=10)
+    # 300 = AUTO_INDEX_MIN_INTERVAL_S (app/services/index_catalog/schemas.py); core.db
+    # cannot import the app layer
+    min_check_interval_s = Column(Integer, nullable=False, default=300)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -356,6 +464,192 @@ class CodeScopeVisibility(Base):
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
 
 
+class CodeScopeAnalysis(Base):
+    """Where one background analysis of a Code KB scope stands (app/services/code_kb/analysis.py).
+
+    ``watermark`` is the newest ``index_catalog`` change (content_changed_at or deleted_at)
+    the analysis has already covered, so "what changed since" is a durable query that
+    survives restarts and merges any number of index runs. ``version`` counts the results
+    worth reporting; ``delivered_version`` is the newest one already handed to a caller.
+    Keyed by the canonical scope spelling, not by host: like the vectors, an analysis
+    belongs to (owner, scope).
+    """
+    __tablename__ = "code_scope_analyses"
+    __table_args__ = (
+        UniqueConstraint("owner_user_id", "project", "kind", name="uq_code_scope_analysis"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id = Column(String(200), nullable=False)
+    project = Column(String(2000), nullable=False)
+    kind = Column(String(50), nullable=False, default="duplicates")
+    watermark = Column(DateTime, nullable=True)
+    version = Column(Integer, nullable=False, default=0)
+    delivered_version = Column(Integer, nullable=False, default=0)
+    last_run_at = Column(DateTime, nullable=True)
+    summary_json = Column(JSON, nullable=True)
+
+
+class CodeDuplicatePair(Base):
+    """One standing near-duplicate file pair of a scope, maintained incrementally.
+
+    ``path_a <= path_b``, the same orientation core/code_kb/duplicate_rollup.py gives a
+    pair, so a pair has exactly one identity whichever file was queried first.
+    """
+    __tablename__ = "code_duplicate_pairs"
+    __table_args__ = (
+        UniqueConstraint("owner_user_id", "project", "path_a", "path_b",
+                         name="uq_code_duplicate_pair"),
+        # Pairs are replaced by "every pair that mentions this file"; path_a is the
+        # unique key's prefix, path_b needs its own index.
+        Index("ix_code_duplicate_pairs_path_b", "owner_user_id", "project", "path_b"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id = Column(String(200), nullable=False)
+    project = Column(String(2000), nullable=False)
+    path_a = Column(String(1000), nullable=False)
+    path_b = Column(String(1000), nullable=False)
+    shared_chunks = Column(Integer, nullable=False)
+    max_score = Column(Float, nullable=False)
+    examples_json = Column(JSON, nullable=True)
+    first_seen_at = Column(DateTime, nullable=False)
+    updated_at = Column(DateTime, nullable=False)
+
+
+class CodeFileSnapshot(Base):
+    """Latest extracted symbol inventory for one indexed code file (Module 3).
+
+    Populated only for scopes that hold at least one live non-conversation doc
+    entry, keeping SQLite compact while enabling chunk-boundary-stable symbol
+    diffs when code files change.
+    """
+    __tablename__ = "code_file_snapshots"
+    __table_args__ = (
+        UniqueConstraint(
+            "owner_user_id", "project", "rel_path",
+            name="uq_code_file_snapshot",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id = Column(String(200), nullable=False)
+    project = Column(String(2000), nullable=False)
+    rel_path = Column(String(1000), nullable=False)
+    symbols_json = Column(JSON, nullable=False, default=list)
+    updated_at = Column(DateTime, nullable=False)
+
+
+class CodeCloneDriftHistory(Base):
+    """Per-pair cooldown record for Clone Drift alerts (Module 1).
+
+    Keyed by (owner, canonical scope, edited_path, sibling_path) and tagged with
+    ``sibling_hash`` so repeated edits to ``edited_path`` do not re-spam while
+    ``sibling_path`` stays unchanged, and sibling updates cleanly reset it.
+    """
+    __tablename__ = "code_clone_drift_history"
+    __table_args__ = (
+        UniqueConstraint(
+            "owner_user_id", "project", "edited_path", "sibling_path",
+            name="uq_code_clone_drift_history",
+        ),
+        Index(
+            "ix_code_clone_drift_history_sibling",
+            "owner_user_id", "project", "sibling_path",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id = Column(String(200), nullable=False)
+    project = Column(String(2000), nullable=False)
+    edited_path = Column(String(1000), nullable=False)
+    sibling_path = Column(String(1000), nullable=False)
+    sibling_hash = Column(String(128), nullable=False)
+    last_alerted_at = Column(DateTime, nullable=False)
+
+
+class CodeMistakeAlertHistory(Base):
+    """Per-file cooldown record for Mistake-Memory Guard reminders (Module 2)."""
+    __tablename__ = "code_mistake_alert_history"
+    __table_args__ = (
+        UniqueConstraint(
+            "owner_user_id", "project", "rel_path", "source_ref",
+            name="uq_code_mistake_alert_history",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id = Column(String(200), nullable=False)
+    project = Column(String(2000), nullable=False)
+    rel_path = Column(String(1000), nullable=False)
+    source_ref = Column(String(200), nullable=False)
+    last_score = Column(Float, nullable=False, default=0.0)
+    last_alerted_at = Column(DateTime, nullable=False)
+
+
+class ResearchRadarWatch(Base):
+    """Explicit user subscription for the daily arXiv Research Radar (Module 4A).
+
+    ``watch_key`` is always non-null (``scope:<canonical_project>`` or
+    ``topic:<sha256[:16]>``) so SQLite UNIQUE enforces idempotency cleanly.
+    """
+    __tablename__ = "research_radar_watches"
+    __table_args__ = (
+        UniqueConstraint("owner_user_id", "watch_key", name="uq_research_radar_watch"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id = Column(String(200), nullable=False, index=True)
+    watch_key = Column(String(2048), nullable=False)
+    project = Column(String(2000), nullable=True)
+    label = Column(String(200), nullable=False)
+    topic_query = Column(Text, nullable=True)
+    min_score = Column(Float, nullable=False, default=0.58)
+    max_papers = Column(Integer, nullable=False, default=5)
+    enabled = Column(Boolean, nullable=False, default=True, index=True)
+    last_run_task_id = Column(Integer, nullable=True)
+    last_run_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now(), nullable=False)
+
+
+class ResearchRadarRun(Base):
+    """Durable idempotency record for one daily arXiv delta radar sweep."""
+    __tablename__ = "research_radar_runs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    delta_task_id = Column(Integer, nullable=False, unique=True)
+    status = Column(String(32), nullable=False, default="completed")
+    papers_scanned = Column(Integer, nullable=False, default=0)
+    hits_found = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+
+
+class ResearchRadarHit(Base):
+    """One matched arXiv paper surfaced for a watch on a given delta task."""
+    __tablename__ = "research_radar_hits"
+    __table_args__ = (
+        UniqueConstraint(
+            "owner_user_id", "watch_key", "delta_task_id", "paper_id",
+            name="uq_research_radar_hit",
+        ),
+        Index("ix_research_radar_hits_owner_created", "owner_user_id", "created_at"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id = Column(String(200), nullable=False)
+    watch_key = Column(String(2048), nullable=False)
+    watch_id = Column(Integer, nullable=True, index=True)
+    project = Column(String(2000), nullable=True)
+    delta_task_id = Column(Integer, nullable=False, index=True)
+    paper_id = Column(String(100), nullable=False)
+    title = Column(String(1000), nullable=False, default="")
+    score = Column(Float, nullable=False)
+    coverage = Column(Integer, nullable=False, default=1)
+    matched_json = Column(JSON, nullable=True)
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+
+
 class PlaybookBullet(Base):
     """Server-side ACE playbook bullet — a reusable lesson (strategy / convention /
     failure-mode / insight) curated per (owner_user_id, project_slug).
@@ -381,6 +675,8 @@ class PlaybookBullet(Base):
     section = Column(String(50), nullable=False, default="insights", comment="patterns|best_practices|insights|failure_mode")
     content = Column(Text, nullable=False, comment="lesson 正文")
     domain = Column(String(200), nullable=True, index=True, comment="可选领域标签")
+    anti_pattern = Column(String(500), nullable=True, comment="可选确定性反模式正则（供 Mistake Guard 零误报匹配）")
+    applies_to = Column(String(500), nullable=True, comment="可选作用域文件 glob（如 core/storage/*.py）")
     helpful = Column(Integer, nullable=False, default=0, comment="正反馈计数（含 grow-and-refine 合并）")
     harmful = Column(Integer, nullable=False, default=0, comment="负反馈计数")
     embedding_json = Column(JSON, nullable=True, comment="dense 向量（brute-force cosine）")
@@ -720,6 +1016,11 @@ class Paper(Base):
       - 删除了原 `id` 自增列（业务零引用，dead weight）
     """
     __tablename__ = "papers"
+    __table_args__ = (
+        # arXiv schedule gauge counts withdrawn arXiv papers (app/services/pipeline/arxiv_schedule.py).
+        # Withdrawn rows are ~0.1% of papers; without a partial index SQLite scans the full table.
+        Index("ix_papers_withdrawn_paper_id", "paper_id", sqlite_where=text("withdrawn = 1")),
+    )
 
     # Business paper_id (e.g. "aaai-2022-20281"). PRIMARY KEY — single source of
     # truth across SQL / Qdrant payload / FastAPI routes (/papers/:paper_id) /
@@ -748,6 +1049,17 @@ class Paper(Base):
     impact_level = Column(String(50), nullable=True, comment="oral|spotlight|poster|regular")
     venue_tier = Column(String(10), nullable=True, comment="CCF-A|CCF-B|CCF-C|other")
     venue_source = Column(String(100), nullable=True, comment="proceedings来源标识")
+    # arXiv: the content version the indexed text was converted from (v1, v2, ...).
+    # Set only for sources that version their text; NULL for conference papers.
+    source_version = Column(String(32), nullable=True, comment="正文所属版本（arXiv: v1/v2…），无版本来源为 NULL")
+    # Origin of the indexed full text: publisher | arxiv | oa_repo. Venue/year/DOI
+    # always come from the official listing; NULL on rows indexed before 2026-11.
+    full_text_source = Column(String(16), nullable=True, comment="全文来源：publisher|arxiv|oa_repo")
+    # arXiv: the newest version is a withdrawal (0kb). The text kept is the last
+    # version that had content; search hides these unless asked (the same flag is
+    # an optional Qdrant payload key, core/storage/papers_payload.py).
+    withdrawn = Column(Boolean, nullable=False, default=False, server_default="0", comment="已撤稿")
+    withdrawn_at = Column(String(40), nullable=True, comment="标记撤稿的 UTC 时间（ISO）")
 
     # 关系
     document = relationship("Document", back_populates="paper")
@@ -766,3 +1078,45 @@ class SystemConfig(Base):
 
     def __repr__(self):
         return f"<SystemConfig(key='{self.key}', value='{self.value[:50] if self.value else None}...')>"
+
+
+class Schedule(Base):
+    """A recurring job definition. APScheduler only keeps time (in memory); this
+    table is the source of truth, rebuilt into jobs at startup
+    (app/services/scheduler/service.py)."""
+    __tablename__ = "schedules"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    key = Column(String(100), nullable=False, unique=True, comment="stable identifier, e.g. arxiv_delta_daily")
+    kind = Column(String(100), nullable=False, index=True, comment="registered JobKind name")
+    title = Column(String(200), nullable=False)
+    enabled = Column(Boolean, nullable=False, default=True)
+    system = Column(Boolean, nullable=False, default=False, comment="built-in seed; cannot be deleted")
+    trigger_json = Column(JSON, nullable=False, comment="daily | weekly | interval, see app/services/scheduler/triggers.py")
+    params_json = Column(JSON, nullable=False, default=dict, comment="validated by the kind's params model")
+    catchup = Column(String(16), nullable=False, default="latest", comment="latest | skip")
+    misfire_grace_s = Column(Integer, nullable=True, comment="None = the kind's default")
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    ticks = relationship("ScheduleTick", back_populates="schedule", cascade="all, delete-orphan")
+
+
+class ScheduleTick(Base):
+    """One trigger of a schedule and what came of it (naive UTC datetimes)."""
+    __tablename__ = "schedule_ticks"
+    __table_args__ = (
+        UniqueConstraint("schedule_id", "scheduled_for", "trigger", name="ux_schedule_tick_slot"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    schedule_id = Column(Integer, ForeignKey("schedules.id", ondelete="CASCADE"), nullable=False, index=True)
+    scheduled_for = Column(DateTime, nullable=False, comment="the slot the trigger was due (UTC)")
+    fired_at = Column(DateTime, nullable=True, comment="when it actually ran (UTC)")
+    trigger = Column(String(16), nullable=False, comment="cron | manual | retry")
+    status = Column(String(16), nullable=False, comment="enqueued | skipped | missed | error")
+    reason = Column(Text, nullable=True)
+    task_id = Column(Integer, nullable=True, index=True)
+    attempt = Column(Integer, nullable=False, default=0)
+
+    schedule = relationship("Schedule", back_populates="ticks")
