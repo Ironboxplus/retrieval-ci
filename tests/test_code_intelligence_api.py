@@ -1,0 +1,71 @@
+"""API route & auth tests for /api/code/* intelligence and /api/research-radar/*."""
+from __future__ import annotations
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.api.routes import code_intelligence as ci_routes
+from app.api.routes import research_radar as rr_routes
+from app.services.research_radar.radar import RadarSweepSummary, ResearchRadarService
+from tests.catalog_sqlite import CatalogDb
+
+
+def _make_app() -> FastAPI:
+    app = FastAPI()
+    app.include_router(ci_routes.router, prefix="/api/code")
+    app.include_router(rr_routes.router, prefix="/api/research-radar")
+    return app
+
+
+def test_oss_reference_enforces_admin_fail_closed_403(monkeypatch):
+    client = TestClient(_make_app(), base_url="http://10.100.100.88:8000")
+    resp = client.post(
+        "/api/code/oss-reference",
+        json={"code": "def foo(): return 1"},
+        headers={"X-Retrival-User-Id": "u1", "X-Retrival-User-Tier": "paying"},
+    )
+    assert resp.status_code == 403
+
+
+def test_research_radar_watch_crud_and_all_owners_admin_gate(tmp_path, monkeypatch):
+    db = CatalogDb(tmp_path / "rr_api.db")
+    svc = ResearchRadarService(session_factory=db.session)
+    monkeypatch.setattr(rr_routes, "get_research_radar_service", lambda: svc)
+    monkeypatch.setattr(rr_routes, "load_delta_new_paper_ids", lambda tid: [])
+
+    client = TestClient(_make_app(), base_url="http://10.100.100.88:8000")
+    u1_headers = {"X-Retrival-User-Id": "u1", "X-Retrival-User-Tier": "paying"}
+    u2_headers = {"X-Retrival-User-Id": "u2", "X-Retrival-User-Tier": "paying"}
+
+    r_create = client.post(
+        "/api/research-radar/watches",
+        json={"topic_query": "diffusion llm", "label": "DLM"},
+        headers=u1_headers,
+    )
+    assert r_create.status_code == 201
+    wid = r_create.json()["watch"]["id"]
+
+    # Foreign delete MUST return 404 (never 403 oracle).
+    r_foreign = client.delete(f"/api/research-radar/watches/{wid}", headers=u2_headers)
+    assert r_foreign.status_code == 404
+
+    # all_owners=True MUST require admin (403 for paying user).
+    r_all = client.post(
+        "/api/research-radar/run",
+        json={"delta_task_id": 1, "all_owners": True},
+        headers=u1_headers,
+    )
+    assert r_all.status_code == 403
+
+    # Owner delete succeeds cleanly.
+    r_del = client.delete(f"/api/research-radar/watches/{wid}", headers=u1_headers)
+    assert r_del.status_code == 200 and r_del.json()["deleted"] is True
+
+
+def test_match_papers_rejects_both_project_and_code_with_422():
+    client = TestClient(_make_app(), base_url="http://10.100.100.88:18080")
+    resp = client.post(
+        "/api/code/match-papers",
+        json={"project": "/repo", "code": "def f(): pass"},
+    )
+    assert resp.status_code == 422
