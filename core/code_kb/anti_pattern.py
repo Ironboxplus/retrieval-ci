@@ -1,0 +1,453 @@
+"""Pure-Python ReDoS-safe validation and matching for Playbook ``anti_pattern`` rules.
+
+Validates user/agent-supplied regex patterns structurally via Python's stdlib
+``re._parser`` (or ``sre_parse`` on <3.11) BEFORE compiling or persisting them:
+  - length cap <= 256 chars;
+  - no backreferences (``GROUPREF`` / ``GROUPREF_EXISTS``);
+  - no nested quantifiers or alternation inside repeats (blocks exponential backtracking);
+  - no excessive bounded repeats (``min > 50`` or ``50 < max < MAXREPEAT``);
+  - at most 3 unbounded quantifiers per pattern AND no overlapping unbounded quantifiers
+    without a disjoint mandatory separator (blocks polynomial blowup like ``.*.*x``,
+    ``.*.*.*x``, ``\\w*\\w*\\w*!``, ``\\s*.*\\s*x``, ``.*foo.*x``);
+  - group nesting depth <= 6, no quantifiers inside lookarounds, no DOTALL (``(?s)``).
+"""
+from __future__ import annotations
+
+import re
+
+try:  # Python 3.11+
+    import re._parser as _re_parser
+    import re._constants as _re_const
+except ImportError:  # pragma: no cover - Python <3.11 fallback
+    import sre_parse as _re_parser  # type: ignore[no-redef]
+    import sre_constants as _re_const  # type: ignore[no-redef]
+
+from app.services.scope_paths import normalize_relative_path, path_matches
+
+MAX_ANTI_PATTERN_LEN = 256
+MAX_BOUNDED_REPEAT = 50
+MAX_UNBOUNDED_QUANTIFIERS = 3
+MAX_GROUP_DEPTH = 6
+MAX_SCAN_CHARS = 8192
+MAX_LINE_LEN_FOR_SCAN = 500
+
+_POSSESSIVE_REPEAT = getattr(_re_const, "POSSESSIVE_REPEAT", None)
+_ATOMIC_GROUP = getattr(_re_const, "ATOMIC_GROUP", None)
+_REPEAT_OPS = tuple(
+    op for op in (_re_const.MAX_REPEAT, _re_const.MIN_REPEAT, _POSSESSIVE_REPEAT)
+    if op is not None
+)
+
+_ASCII_ALL = frozenset(range(128))
+_ASCII_NON_NL = _ASCII_ALL - {ord("\n")}
+_ASCII_DIGIT = frozenset(range(ord("0"), ord("9") + 1))
+_ASCII_SPACE = frozenset(ord(c) for c in " \t\n\r\f\v")
+_ASCII_WORD = frozenset(
+    list(range(ord("0"), ord("9") + 1))
+    + list(range(ord("A"), ord("Z") + 1))
+    + list(range(ord("a"), ord("z") + 1))
+    + [ord("_")]
+)
+_CATEGORY_CHARSETS: dict[object, frozenset[int]] = {
+    _re_const.CATEGORY_DIGIT: _ASCII_DIGIT,
+    _re_const.CATEGORY_NOT_DIGIT: _ASCII_ALL - _ASCII_DIGIT,
+    _re_const.CATEGORY_SPACE: _ASCII_SPACE,
+    _re_const.CATEGORY_NOT_SPACE: _ASCII_ALL - _ASCII_SPACE,
+    _re_const.CATEGORY_WORD: _ASCII_WORD,
+    _re_const.CATEGORY_NOT_WORD: _ASCII_ALL - _ASCII_WORD,
+}
+
+
+def _expand_ignorecase(chars: set[int]) -> frozenset[int]:
+    expanded = set(chars)
+    for code in list(chars):
+        if ord("a") <= code <= ord("z"):
+            expanded.add(code - 32)
+        elif ord("A") <= code <= ord("Z"):
+            expanded.add(code + 32)
+    return frozenset(expanded)
+
+
+def _node_charset(op: object, av: object, *, ignorecase: bool) -> frozenset[int]:
+    """Conservative over-approximation of ASCII byte values ``(op, av)`` can consume."""
+    if op == _re_const.LITERAL:
+        code = int(av)  # type: ignore[arg-type]
+        if 0 <= code < 128:
+            return _expand_ignorecase({code}) if ignorecase else frozenset({code})
+        return _ASCII_ALL
+    if op == _re_const.NOT_LITERAL:
+        code = int(av)  # type: ignore[arg-type]
+        if 0 <= code < 128:
+            drop = _expand_ignorecase({code}) if ignorecase else frozenset({code})
+            return _ASCII_ALL - drop
+        return _ASCII_ALL
+    if op == _re_const.ANY:
+        return _ASCII_NON_NL
+    if op == _re_const.CATEGORY:
+        return _CATEGORY_CHARSETS.get(av, _ASCII_ALL)
+    if op == _re_const.IN:
+        items = list(av)  # type: ignore[arg-type]
+        negated = bool(items) and items[0][0] == _re_const.NEGATE
+        if negated:
+            items = items[1:]
+        acc: set[int] = set()
+        unknown_in_negated = False
+        for sub_op, sub_av in items:
+            if sub_op == _re_const.LITERAL:
+                c = int(sub_av)
+                if 0 <= c < 128:
+                    acc.add(c)
+                elif not negated:
+                    acc.update(_ASCII_ALL)
+            elif sub_op == _re_const.RANGE:
+                lo, hi = int(sub_av[0]), int(sub_av[1])
+                if lo < 128:
+                    acc.update(range(max(0, lo), min(hi, 127) + 1))
+                if hi >= 128 and not negated:
+                    acc.update(_ASCII_ALL)
+            elif sub_op == _re_const.CATEGORY:
+                cat = _CATEGORY_CHARSETS.get(sub_av)
+                if cat is None:
+                    if negated:
+                        unknown_in_negated = True
+                    else:
+                        acc.update(_ASCII_ALL)
+                else:
+                    acc.update(cat)
+            else:
+                if negated:
+                    unknown_in_negated = True
+                else:
+                    acc.update(_ASCII_ALL)
+        if ignorecase:
+            acc = set(_expand_ignorecase(acc))
+        if negated:
+            return _ASCII_ALL if unknown_in_negated else (_ASCII_ALL - frozenset(acc))
+        return frozenset(acc)
+    if op in _REPEAT_OPS:
+        return _seq_charset(av[2], ignorecase=ignorecase)  # type: ignore[index]
+    if op == _re_const.SUBPATTERN:
+        return _seq_charset(av[3], ignorecase=ignorecase)  # type: ignore[index]
+    if _ATOMIC_GROUP is not None and op == _ATOMIC_GROUP:
+        return _seq_charset(av, ignorecase=ignorecase)  # type: ignore[arg-type]
+    if op == _re_const.BRANCH:
+        out: set[int] = set()
+        for branch in av[1]:  # type: ignore[index]
+            out.update(_seq_charset(branch, ignorecase=ignorecase))
+        return frozenset(out)
+    return frozenset()
+
+
+def _seq_charset(nodes, *, ignorecase: bool) -> frozenset[int]:
+    out: set[int] = set()
+    for op, av in nodes:
+        out.update(_node_charset(op, av, ignorecase=ignorecase))
+    return frozenset(out)
+
+
+def _node_mandatory_sets(op: object, av: object, *, ignorecase: bool) -> list[frozenset[int]]:
+    """Char-sets guaranteed to be consumed on EVERY match of ``(op, av)``.
+
+    Empty list means the node is nullable or zero-width (offers no separation guarantee).
+    """
+    if op in (_re_const.LITERAL, _re_const.NOT_LITERAL, _re_const.ANY, _re_const.IN, _re_const.CATEGORY):
+        cs = _node_charset(op, av, ignorecase=ignorecase)
+        return [cs] if cs else []
+    if op in _REPEAT_OPS:
+        min_c, _max_c, sub = av  # type: ignore[misc]
+        if min_c <= 0:
+            return []
+        return _seq_mandatory_sets(sub, ignorecase=ignorecase)
+    if op == _re_const.SUBPATTERN:
+        return _seq_mandatory_sets(av[3], ignorecase=ignorecase)  # type: ignore[index]
+    if _ATOMIC_GROUP is not None and op == _ATOMIC_GROUP:
+        return _seq_mandatory_sets(av, ignorecase=ignorecase)  # type: ignore[arg-type]
+    if op == _re_const.BRANCH:
+        # A branch guarantees a separator char only if EVERY alternative is non-nullable;
+        # picking the tightest mandatory set per branch and unioning them gives a sound
+        # superset of chars guaranteed to appear in any match of the branch.
+        branch_sets: list[frozenset[int]] = []
+        for branch in av[1]:  # type: ignore[index]
+            msets = _seq_mandatory_sets(branch, ignorecase=ignorecase)
+            if not msets:
+                return []
+            branch_sets.append(min(msets, key=len))
+        if not branch_sets:
+            return []
+        return [frozenset().union(*branch_sets)]
+    return []
+
+
+def _seq_mandatory_sets(nodes, *, ignorecase: bool) -> list[frozenset[int]]:
+    out: list[frozenset[int]] = []
+    for op, av in nodes:
+        out.extend(_node_mandatory_sets(op, av, ignorecase=ignorecase))
+    return out
+
+
+def _flatten_sequence_items(
+    nodes, *, ignorecase: bool,
+) -> list[tuple[list[frozenset[int]], list[frozenset[int]]]]:
+    """Flatten groups into sequence items of ``(unbounded_charsets, mandatory_sets)``
+    and recursively check every ``BRANCH`` arm for pairwise overlapping unbounded quantifiers."""
+    items: list[tuple[list[frozenset[int]], list[frozenset[int]]]] = []
+    for op, av in nodes:
+        if op == _re_const.SUBPATTERN:
+            items.extend(_flatten_sequence_items(av[3], ignorecase=ignorecase))
+        elif _ATOMIC_GROUP is not None and op == _ATOMIC_GROUP:
+            items.extend(_flatten_sequence_items(av, ignorecase=ignorecase))
+        elif op in _REPEAT_OPS:
+            min_c, max_c, sub = av
+            if max_c == _re_const.MAXREPEAT:
+                cs = _seq_charset(sub, ignorecase=ignorecase) or _ASCII_ALL
+                msets = _seq_mandatory_sets(sub, ignorecase=ignorecase) if min_c >= 1 else []
+                items.append(([cs], msets))
+            else:
+                # Nested repeats are already banned; bounded repeat has no unbounded quantifiers.
+                msets = _seq_mandatory_sets(sub, ignorecase=ignorecase) if min_c >= 1 else []
+                items.append(([], msets))
+        elif op == _re_const.BRANCH:
+            branch_unbounded: list[frozenset[int]] = []
+            for branch in av[1]:
+                sub_items = _flatten_sequence_items(branch, ignorecase=ignorecase)
+                _check_sequence_overlap(sub_items)
+                for u_list, _m in sub_items:
+                    branch_unbounded.extend(u_list)
+            msets = _node_mandatory_sets(op, av, ignorecase=ignorecase)
+            items.append((branch_unbounded, msets))
+        else:
+            msets = _node_mandatory_sets(op, av, ignorecase=ignorecase)
+            items.append(([], msets))
+    return items
+
+
+def _check_sequence_overlap(
+    items: list[tuple[list[frozenset[int]], list[frozenset[int]]]],
+) -> None:
+    """Reject any pair of unbounded quantifiers in sequence whose character sets overlap
+    unless separated by a mandatory token disjoint from at least one of them (IDA check)."""
+    u_positions = [idx for idx, (u_list, _m) in enumerate(items) if u_list]
+    if len(u_positions) < 2:
+        return
+    for p_idx in range(len(u_positions)):
+        i = u_positions[p_idx]
+        for q_idx in range(p_idx + 1, len(u_positions)):
+            j = u_positions[q_idx]
+            between_mandatory: list[frozenset[int]] = []
+            for mid in range(i + 1, j):
+                between_mandatory.extend(items[mid][1])
+            for cs_i in items[i][0]:
+                for cs_j in items[j][0]:
+                    if cs_i.isdisjoint(cs_j):
+                        continue
+                    # Polynomial backtracking is prevented iff some mandatory token between
+                    # Q_i and Q_j cannot be consumed by Q_i OR cannot be consumed by Q_j.
+                    separated = any(
+                        mset.isdisjoint(cs_i) or mset.isdisjoint(cs_j)
+                        for mset in between_mandatory
+                    )
+                    if not separated:
+                        raise ValueError(
+                            "anti_pattern has overlapping unbounded quantifiers without a "
+                            "disjoint mandatory separator (ReDoS risk)"
+                        )
+
+
+def validate_anti_pattern(pattern: str | None) -> str | None:
+    """Validate and normalize an optional regex anti-pattern. Raises ``ValueError`` if unsafe."""
+    if pattern is None:
+        return None
+    cleaned = pattern.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_ANTI_PATTERN_LEN:
+        raise ValueError(
+            f"anti_pattern must be <= {MAX_ANTI_PATTERN_LEN} characters, got {len(cleaned)}"
+        )
+    try:
+        parsed = _re_parser.parse(cleaned)
+        re.compile(cleaned)
+    except re.error as exc:
+        raise ValueError(f"invalid anti_pattern regex: {exc}") from exc
+
+    flags = getattr(parsed.state, "flags", 0)
+    if flags & re.DOTALL:
+        raise ValueError("anti_pattern must not enable DOTALL (?s)")
+
+    unbounded = 0
+
+    def _walk(nodes, *, in_repeat: bool, in_lookaround: bool, depth: int) -> None:
+        nonlocal unbounded
+        if depth > MAX_GROUP_DEPTH:
+            raise ValueError(f"anti_pattern nesting exceeds depth {MAX_GROUP_DEPTH}")
+        for op, av in nodes:
+            if op in (_re_const.GROUPREF, _re_const.GROUPREF_EXISTS):
+                raise ValueError("anti_pattern must not use backreferences")
+            if op in _REPEAT_OPS:
+                min_c, max_c, sub = av
+                is_unbounded = max_c == _re_const.MAXREPEAT
+                # Treat any variable or multi-match repeat (including `{0,1}` / `?` inside
+                # an outer repeat like `(a?){50}`) as a nested-quantifier hazard.
+                is_variable_or_multi = is_unbounded or max_c > 1 or min_c != max_c
+                if in_lookaround and is_variable_or_multi:
+                    raise ValueError("anti_pattern must not place quantifiers inside lookarounds")
+                if min_c > MAX_BOUNDED_REPEAT or (not is_unbounded and max_c > MAX_BOUNDED_REPEAT):
+                    raise ValueError(
+                        f"anti_pattern repeat count exceeds limit {MAX_BOUNDED_REPEAT}"
+                    )
+                if in_repeat and is_variable_or_multi:
+                    raise ValueError("anti_pattern must not contain nested quantifiers")
+                if is_unbounded:
+                    unbounded += 1
+                    if unbounded > MAX_UNBOUNDED_QUANTIFIERS:
+                        raise ValueError(
+                            f"anti_pattern exceeds {MAX_UNBOUNDED_QUANTIFIERS} unbounded quantifiers"
+                        )
+                _walk(
+                    sub,
+                    in_repeat=(in_repeat or is_variable_or_multi),
+                    in_lookaround=in_lookaround,
+                    depth=depth + 1,
+                )
+            elif op == _re_const.SUBPATTERN:
+                _walk(av[3], in_repeat=in_repeat, in_lookaround=in_lookaround, depth=depth + 1)
+            elif _ATOMIC_GROUP is not None and op == _ATOMIC_GROUP:
+                _walk(av, in_repeat=in_repeat, in_lookaround=in_lookaround, depth=depth + 1)
+            elif op == _re_const.BRANCH:
+                if in_repeat:
+                    raise ValueError("anti_pattern must not place alternation inside a repeat")
+                for branch in av[1]:
+                    _walk(branch, in_repeat=in_repeat, in_lookaround=in_lookaround, depth=depth + 1)
+            elif op in (_re_const.ASSERT, _re_const.ASSERT_NOT):
+                _walk(av[1], in_repeat=in_repeat, in_lookaround=True, depth=depth + 1)
+
+    _walk(parsed, in_repeat=False, in_lookaround=False, depth=0)
+    flat_items = _flatten_sequence_items(parsed, ignorecase=bool(flags & re.IGNORECASE))
+    _check_sequence_overlap(flat_items)
+    return cleaned
+
+
+def validate_applies_to(applies_to: str | None) -> str | None:
+    """Validate optional comma-separated relative glob(s) for a Playbook rule."""
+    if applies_to is None:
+        return None
+    parts = [p.strip() for p in applies_to.split(",") if p.strip()]
+    if not parts:
+        return None
+    normalized = [normalize_relative_path(p) for p in parts]
+    return ",".join(normalized)
+
+
+def path_matches_applies_to(rel_path: str, applies_to: str | None, *, case_sensitive: bool = True) -> bool:
+    """True when ``applies_to`` is empty or any comma-separated glob matches ``rel_path``."""
+    if not applies_to or not applies_to.strip():
+        return True
+    for raw in applies_to.split(","):
+        pat = raw.strip()
+        if not pat:
+            continue
+        try:
+            if path_matches(rel_path, pat, case_sensitive=case_sensitive):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _find_inline_comment_start(line: str, *, language: str | None = None) -> int | None:
+    """Return the column of a real inline ``#`` or ``//`` comment outside string literals.
+
+    Respects Python (where ``//`` is floor division, never a comment) vs C/JS/Go/Rust/Java
+    (where ``//`` is a comment and ``#`` is not).
+    """
+    lang = (language or "").strip().lower()
+    allow_hash = lang in ("", "python", "py", "sh", "bash", "yaml", "yml", "toml", "ruby", "rb")
+    allow_slashes = lang not in ("python", "py", "sh", "bash", "yaml", "yml", "toml", "ruby", "rb")
+    quote: str | None = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            continue
+        if allow_hash and ch == "#":
+            return i
+        if allow_slashes and ch == "/" and i + 1 < n and line[i + 1] == "/":
+            # When language is unknown, avoid misclassifying Python floor division `x // 2`
+            if lang == "" and i > 0 and line[:i].rstrip().endswith((")", "]", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9")):
+                i += 2
+                continue
+            if lang == "" and i > 0:
+                prev_nonspace = line[:i].rstrip()
+                if prev_nonspace and (prev_nonspace[-1].isalnum() or prev_nonspace[-1] == "_") and not prev_nonspace.endswith((";", "{", "}", ":")):
+                    # Heuristic: `total // 2` has an expression before `//` AND no statement end
+                    after = line[i + 2:].lstrip()
+                    if after and (after[0].isdigit() or after[0] in ("(", "-")):
+                        i += 2
+                        continue
+            return i
+        i += 1
+    return None
+
+
+def _match_is_pure_comment(code: str, start: int, end: int, *, language: str | None = None) -> bool:
+    """True if the entire match falls on a pure comment line or after an inline comment
+    marker, while keeping real code lines (``*args``, ``*ptr``, Python ``//``) and string
+    literals intact."""
+    line_start = code.rfind("\n", 0, start) + 1
+    line_end = code.find("\n", end)
+    if line_end == -1:
+        line_end = len(code)
+    if "\n" in code[start:end]:
+        return False
+    line = code[line_start:line_end]
+    stripped = line.lstrip()
+    if stripped.startswith(("#", "//", "/*", "*/")) or stripped == "*" or stripped.startswith("* "):
+        return True
+    comment_col = _find_inline_comment_start(line, language=language)
+    if comment_col is not None and (start - line_start) >= comment_col:
+        return True
+    return False
+
+
+def match_anti_pattern_on_code(
+    pattern: str,
+    code: str,
+    *,
+    language: str | None = None,
+) -> tuple[int, str] | None:
+    """Safely search ``code`` for ``pattern``; returns ``(0-based line offset, line snippet)``
+    or ``None`` if absent, minified, unsafe, or inside a comment."""
+    if not code or not pattern:
+        return None
+    snippet = code[:MAX_SCAN_CHARS]
+    if any(len(line) > MAX_LINE_LEN_FOR_SCAN for line in snippet.splitlines()):
+        return None
+    try:
+        validated = validate_anti_pattern(pattern)
+        if not validated:
+            return None
+        compiled = re.compile(validated)
+    except (ValueError, re.error):
+        return None
+
+    for m in compiled.finditer(snippet):
+        if _match_is_pure_comment(snippet, m.start(), m.end(), language=language):
+            continue
+        line_offset = snippet.count("\n", 0, m.start())
+        line_start = snippet.rfind("\n", 0, m.start()) + 1
+        line_end = snippet.find("\n", m.end())
+        if line_end == -1:
+            line_end = len(snippet)
+        return line_offset, snippet[line_start:line_end].strip()[:140]
+    return None
