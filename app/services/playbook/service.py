@@ -25,6 +25,7 @@ from app.services.playbook.schemas import (
     PlaybookRecordRequest,
     PlaybookSearchRequest,
 )
+from core.code_kb.anti_pattern import validate_anti_pattern, validate_applies_to
 from core.db.database import get_db_session
 from core.db.models import PlaybookBullet
 
@@ -86,6 +87,7 @@ class PlaybookService:
             id=b.id, bullet_key=b.bullet_key, owner_user_id=b.owner_user_id,
             project_slug=b.project_slug,
             content=b.content, section=b.section, domain=b.domain,
+            anti_pattern=b.anti_pattern, applies_to=b.applies_to,
             helpful=b.helpful, harmful=b.harmful, score=score, deduped=deduped,
             created_at=b.created_at, updated_at=b.updated_at,
         )
@@ -104,6 +106,8 @@ class PlaybookService:
         content = (request.content or "").strip()
         if not content:
             raise ValueError("playbook content must be non-empty")
+        anti_pattern = validate_anti_pattern(request.anti_pattern)
+        applies_to = validate_applies_to(request.applies_to)
         vec = self._embed_one(content)
 
         with self.session() as session:
@@ -119,6 +123,10 @@ class PlaybookService:
                     best_score, best = s, row
             if best is not None and best_score >= self.dedup_threshold:
                 best.helpful += 1
+                if anti_pattern is not None:
+                    best.anti_pattern = anti_pattern
+                if applies_to is not None:
+                    best.applies_to = applies_to
                 best.updated_at = _utcnow()
                 session.flush()
                 logger.info("playbook dedup-merge id=%s sim=%.3f helpful=%d",
@@ -139,6 +147,10 @@ class PlaybookService:
                 existing.helpful += 1
                 existing.section = request.section
                 existing.domain = request.domain
+                if anti_pattern is not None:
+                    existing.anti_pattern = anti_pattern
+                if applies_to is not None:
+                    existing.applies_to = applies_to
                 existing.embedding_json = vec
                 existing.updated_at = _utcnow()
                 session.flush()
@@ -149,7 +161,8 @@ class PlaybookService:
             bullet = PlaybookBullet(
                 owner_user_id=owner_user_id, project_slug=request.project_slug,
                 bullet_key=key, section=request.section, content=content,
-                domain=request.domain, helpful=0, harmful=0, embedding_json=vec,
+                domain=request.domain, anti_pattern=anti_pattern, applies_to=applies_to,
+                helpful=0, harmful=0, embedding_json=vec,
             )
             session.add(bullet)
             session.flush()

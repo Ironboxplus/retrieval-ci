@@ -236,6 +236,18 @@
               "title": "Limit"
             },
             "description": "返回的最大事件数"
+          },
+          {
+            "name": "tail",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "返回最新的 limit 条（仍按 ID 升序），而不是最早的",
+              "default": false,
+              "title": "Tail"
+            },
+            "description": "返回最新的 limit 条（仍按 ID 升序），而不是最早的"
           }
         ],
         "responses": {
@@ -510,7 +522,7 @@
           "任务管理"
         ],
         "summary": "Stream Task",
-        "description": "以 SSE 形式流式输出任务快照、事件和资源数据。",
+        "description": "以 SSE 形式流式输出任务快照、事件和资源数据（WHATWG HTML 9.2）。\n\n`task-event` 带 `id:`（= TaskEvent.id），断线重连时浏览器自动带 `Last-Event-ID`，\n只补发 id 更大的事件；`snapshot` / `resource` / `final` 不带 id。流首发 `retry:`，\n空闲每 15 s 发注释行保活。任务进入终态后发 `final` 并由服务器结束连接：\n**客户端收到 `final` 必须调用 `EventSource.close()`**，否则浏览器会按 `retry:` 自动重连，\n每次都再收到一份 snapshot + final。",
         "operationId": "stream_task_api_tasks__task_id__stream_get",
         "parameters": [
           {
@@ -543,6 +555,22 @@
               "default": 0,
               "title": "After Resource Id"
             }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Last-Event-Id"
+            }
           }
         ],
         "responses": {
@@ -573,7 +601,7 @@
           "任务管理"
         ],
         "summary": "Stream Task Workflow",
-        "description": "以 SSE 形式流式输出任务详情、工作流图、事件和资源数据。",
+        "description": "以 SSE 形式流式输出任务详情、工作流图、事件和资源数据。\n\n重连、`id:`、保活与结束语义同 `/{task_id}/stream`：收到 `final` 后客户端必须 `close()`。",
         "operationId": "stream_task_workflow_api_tasks__task_id__workflow_stream_get",
         "parameters": [
           {
@@ -605,6 +633,22 @@
               "minimum": 0,
               "default": 0,
               "title": "After Resource Id"
+            }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Last-Event-Id"
             }
           }
         ],
@@ -2505,6 +2549,37 @@
             "description": "Include the per-dir/per-file tree (with content hashes). Default False = compact summary (project counts + freshness only); the full tree is ~10MB for a heavy indexer and the inventory tool never renders files."
           },
           {
+            "name": "lean",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "With detail=True, return only the fields an incremental diff compares (rel_path, kind, language, chunk_count, content_hash, size_bytes); indexed_at, collection and metadata come back empty. Servers that predate it ignore the flag and return the full tree.",
+              "default": false,
+              "title": "Lean"
+            },
+            "description": "With detail=True, return only the fields an incremental diff compares (rel_path, kind, language, chunk_count, content_hash, size_bytes); indexed_at, collection and metadata come back empty. Servers that predate it ignore the flag and return the full tree."
+          },
+          {
+            "name": "project_contains",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 2000
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Compact summary only: render just the projects whose path contains this fragment (case-insensitive, backslash read as slash). users, hosts and totals still describe the whole inventory.",
+              "title": "Project Contains"
+            },
+            "description": "Compact summary only: render just the projects whose path contains this fragment (case-insensitive, backslash read as slash). users, hosts and totals still describe the whole inventory."
+          },
+          {
             "name": "X-Retrival-User-Id",
             "in": "header",
             "required": false,
@@ -3158,6 +3233,18 @@
             }
           },
           {
+            "name": "scope_notice",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Also claim and return the scope's undelivered analysis summary. Off by default: a client's own progress polling must not consume a message meant for a person.",
+              "default": false,
+              "title": "Scope Notice"
+            },
+            "description": "Also claim and return the scope's undelivered analysis summary. Off by default: a client's own progress polling must not consume a message meant for a person."
+          },
+          {
             "name": "X-Retrival-User-Id",
             "in": "header",
             "required": false,
@@ -3497,6 +3584,892 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CodeDeleteResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/code/analysis/alerts": {
+      "get": {
+        "tags": [
+          "Code Intelligence"
+        ],
+        "summary": "List Scope Alerts",
+        "description": "Read-only inspection of persisted background analysis alerts for one scope.",
+        "operationId": "list_scope_alerts_api_code_analysis_alerts_get",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000,
+              "title": "Project"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Scope Alerts Api Code Analysis Alerts Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/code/doc-staleness": {
+      "post": {
+        "tags": [
+          "Code Intelligence"
+        ],
+        "summary": "Check Doc Staleness",
+        "description": "On-demand doc–code path staleness scan against SQLite IndexCatalog (0 Qdrant queries).",
+        "operationId": "check_doc_staleness_api_code_doc_staleness_post",
+        "parameters": [
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DocStalenessRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Check Doc Staleness Api Code Doc Staleness Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/code/match-papers": {
+      "post": {
+        "tags": [
+          "Code Intelligence"
+        ],
+        "summary": "Code Match Papers",
+        "description": "Map an indexed code repo/path_glob or raw code snippet to top papers & arXiv.",
+        "operationId": "code_match_papers_api_code_match_papers_post",
+        "parameters": [
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CodeToPapersRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Code Match Papers Api Code Match Papers Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/code/review-pitfalls": {
+      "post": {
+        "tags": [
+          "Code Intelligence"
+        ],
+        "summary": "Code Review Pitfalls",
+        "description": "Retrieve OpenReview reviewer critique examples relevant to a method or code scope.",
+        "operationId": "code_review_pitfalls_api_code_review_pitfalls_post",
+        "parameters": [
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviewPitfallsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Code Review Pitfalls Api Code Review Pitfalls Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/code/cross-project-reuse": {
+      "post": {
+        "tags": [
+          "Code Intelligence"
+        ],
+        "summary": "Code Cross Project Reuse",
+        "description": "On-demand detection of code duplicated across the caller's other private repositories.",
+        "operationId": "code_cross_project_reuse_api_code_cross_project_reuse_post",
+        "parameters": [
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CrossPrivateReuseRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Code Cross Project Reuse Api Code Cross Project Reuse Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/code/oss-reference": {
+      "post": {
+        "tags": [
+          "Code Intelligence"
+        ],
+        "summary": "Code Oss Reference",
+        "description": "Compare private code or a snippet against curated active OSS repositories.\n\nAdmin-gated fail-closed (mirrors /api/code/federated-search include_public=true).",
+        "operationId": "code_oss_reference_api_code_oss_reference_post",
+        "parameters": [
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Tier",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Tier"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OssReferenceRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Code Oss Reference Api Code Oss Reference Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/code/test-gaps": {
+      "post": {
+        "tags": [
+          "Code Intelligence"
+        ],
+        "summary": "Code Test Gaps",
+        "description": "Find untested production symbols and recommend nearest already-tested sibling templates.",
+        "operationId": "code_test_gaps_api_code_test_gaps_post",
+        "parameters": [
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestGapRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Code Test Gaps Api Code Test Gaps Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/code/health": {
+      "post": {
+        "tags": [
+          "Code Intelligence"
+        ],
+        "summary": "Code Health",
+        "description": "Analyze misplaced files, full-scope dead-code candidates, doc staleness, and alerts.",
+        "operationId": "code_health_api_code_health_post",
+        "parameters": [
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CodeHealthRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Code Health Api Code Health Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/research-radar/watches": {
+      "get": {
+        "tags": [
+          "Research Radar"
+        ],
+        "summary": "List Radar Watches",
+        "operationId": "list_radar_watches_api_research_radar_watches_get",
+        "parameters": [
+          {
+            "name": "include_disabled",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Disabled"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Radar Watches Api Research Radar Watches Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Research Radar"
+        ],
+        "summary": "Upsert Radar Watch",
+        "operationId": "upsert_radar_watch_api_research_radar_watches_post",
+        "parameters": [
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResearchRadarWatchCreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Upsert Radar Watch Api Research Radar Watches Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/research-radar/watches/{watch_id}": {
+      "delete": {
+        "tags": [
+          "Research Radar"
+        ],
+        "summary": "Delete Radar Watch",
+        "description": "Delete caller's own watch (404 for unknown or another owner's watch — never 403 oracle).",
+        "operationId": "delete_radar_watch_api_research_radar_watches__watch_id__delete",
+        "parameters": [
+          {
+            "name": "watch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Watch Id"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Radar Watch Api Research Radar Watches  Watch Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/research-radar/run": {
+      "post": {
+        "tags": [
+          "Research Radar"
+        ],
+        "summary": "Run Radar",
+        "description": "Run Research Radar against a completed arXiv delta task (latest if omitted).\n\n``all_owners=False`` runs ONLY the caller's watches (``resolve_owner``).\n``all_owners=True`` requires ``resolve_admin`` (fail-closed 403).",
+        "operationId": "run_radar_api_research_radar_run_post",
+        "parameters": [
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Tier",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Tier"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResearchRadarRunRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Run Radar Api Research Radar Run Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/research-radar/hits": {
+      "get": {
+        "tags": [
+          "Research Radar"
+        ],
+        "summary": "List Radar Hits",
+        "operationId": "list_radar_hits_api_research_radar_hits_get",
+        "parameters": [
+          {
+            "name": "watch_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Watch Id"
+            }
+          },
+          {
+            "name": "project",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 2000
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            }
+          },
+          {
+            "name": "delta_task_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Delta Task Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 20,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Radar Hits Api Research Radar Hits Get"
                 }
               }
             }
@@ -5616,6 +6589,679 @@
         }
       }
     },
+    "/api/schedules/kinds": {
+      "get": {
+        "tags": [
+          "Schedules"
+        ],
+        "summary": "List schedulable job kinds",
+        "operationId": "list_kinds_api_schedules_kinds_get",
+        "parameters": [
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Tier",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Tier"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ScheduleKindResponse"
+                  },
+                  "title": "Response List Kinds Api Schedules Kinds Get"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Admin access required"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/schedules": {
+      "get": {
+        "tags": [
+          "Schedules"
+        ],
+        "summary": "List schedules with live state",
+        "operationId": "list_schedules_api_schedules_get",
+        "parameters": [
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Tier",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Tier"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ScheduleResponse"
+                  },
+                  "title": "Response List Schedules Api Schedules Get"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Admin access required"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Schedules"
+        ],
+        "summary": "Create a schedule",
+        "operationId": "create_schedule_api_schedules_post",
+        "parameters": [
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Tier",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Tier"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScheduleCreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Admin access required"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/schedules/{schedule_id}": {
+      "patch": {
+        "tags": [
+          "Schedules"
+        ],
+        "summary": "Edit a schedule",
+        "operationId": "patch_schedule_api_schedules__schedule_id__patch",
+        "parameters": [
+          {
+            "name": "schedule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Schedule Id"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Tier",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Tier"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SchedulePatchRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Admin access required"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Schedules"
+        ],
+        "summary": "Delete a schedule",
+        "operationId": "delete_schedule_api_schedules__schedule_id__delete",
+        "parameters": [
+          {
+            "name": "schedule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Schedule Id"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Tier",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Tier"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleDeleteResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Admin access required"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/schedules/{schedule_id}/run": {
+      "post": {
+        "tags": [
+          "Schedules"
+        ],
+        "summary": "Run a schedule now",
+        "operationId": "run_schedule_api_schedules__schedule_id__run_post",
+        "parameters": [
+          {
+            "name": "schedule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Schedule Id"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Tier",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Tier"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleFireResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Admin access required"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/schedules/{schedule_id}/ticks": {
+      "get": {
+        "tags": [
+          "Schedules"
+        ],
+        "summary": "Trigger history",
+        "operationId": "list_ticks_api_schedules__schedule_id__ticks_get",
+        "parameters": [
+          {
+            "name": "schedule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Schedule Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "before_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Return ticks older than this tick id",
+              "title": "Before Id"
+            },
+            "description": "Return ticks older than this tick id"
+          },
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Tier",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Tier"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ScheduleTickResponse"
+                  },
+                  "title": "Response List Ticks Api Schedules  Schedule Id  Ticks Get"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Admin access required"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/schedules/preview": {
+      "post": {
+        "tags": [
+          "Schedules"
+        ],
+        "summary": "Preview a trigger's next fire times",
+        "operationId": "preview_trigger_api_schedules_preview_post",
+        "parameters": [
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Tier",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Tier"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SchedulePreviewRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SchedulePreviewResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Admin access required"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/dashboard/overview": {
       "get": {
         "tags": [
@@ -5694,7 +7340,7 @@
           "dashboard"
         ],
         "summary": "Distribution",
-        "description": "Aggregations for charts: chunks-by-level, papers-by-venue, papers-by-year.",
+        "description": "Aggregations for charts: chunks-by-level, papers-by-venue, papers-by-year.\n\nThe GROUP BY scans take 2-19 s on the production tables, so the result is served from\nthe shared stale-while-revalidate cache (10 min TTL, background refresh).",
         "operationId": "distribution_api_dashboard_distribution_get",
         "responses": {
           "200": {
@@ -6013,7 +7659,7 @@
           "papers"
         ],
         "summary": "Get Tags",
-        "description": "获取所有可用标签（会议/年份/tier/track/impact）用于筛选",
+        "description": "获取所有可用标签（会议/年份/tier/track/impact）用于筛选\n\n普通 `def` 路由（在线程池执行，不占事件循环）；GROUP BY 要扫 24 万行论文表，\n走共享的 stale-while-revalidate 缓存（10 分钟，过期先返回旧值并后台刷新）。",
         "operationId": "get_tags_api_papers_tags_get",
         "responses": {
           "200": {
@@ -6176,6 +7822,18 @@
               "title": "Page Size"
             },
             "description": "Results per page"
+          },
+          {
+            "name": "include_withdrawn",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Include withdrawn arXiv papers (default: hidden)",
+              "default": false,
+              "title": "Include Withdrawn"
+            },
+            "description": "Include withdrawn arXiv papers (default: hidden)"
           }
         ],
         "responses": {
@@ -6206,7 +7864,7 @@
           "papers"
         ],
         "summary": "Get Index Coverage",
-        "description": "每个 venue 索引到了哪些年份，以及各年多少篇。\n\n`/api/papers/stats` 只有全局总数，答不了「NeurIPS 索引到哪年了」。这里一次\n`GROUP BY venue, year` 取回全部 81 个 (venue, year) 单元格（实测 0.12s，\n18 个 venue / 2021-2026），venue 级的 count 与 min/max year 在内存里派生，\n不再多打一次 SQL。\n\n结果缓存 `_COVERAGE_TTL_SECONDS`：这份数据只在 ingest 之后变，而首次冷查询\n要 2.67s（页缓存未热），不该让每次打开检索页都付这个钱。",
+        "description": "每个 venue 索引到了哪些年份，以及各年多少篇。\n\n`/api/papers/stats` 只有全局总数，答不了「NeurIPS 索引到哪年了」。这里一次\n`GROUP BY venue, year` 取回全部 81 个 (venue, year) 单元格（实测 0.12s，\n18 个 venue / 2021-2026），venue 级的 count 与 min/max year 在内存里派生，\n不再多打一次 SQL。\n\n结果走共享 stale-while-revalidate 缓存（`DISTRIBUTION_TTL_SECONDS`）：这份数据只在\ningest 之后变，而首次冷查询要 2.67s（页缓存未热），不该让每次打开检索页都付这个钱。",
         "operationId": "get_index_coverage_api_papers_coverage_get",
         "responses": {
           "200": {
@@ -6723,6 +8381,80 @@
         }
       }
     },
+    "/api/pipeline/reembed": {
+      "post": {
+        "tags": [
+          "pipeline"
+        ],
+        "summary": "Start Reembed Pipeline",
+        "description": "Start a `reembed_pipeline` task: re-embed the vectors written before the embedding profile.\n\nAdmin only. Observe it like any task: GET /api/tasks/{id}, its subtasks and events.",
+        "operationId": "start_reembed_pipeline_api_pipeline_reembed_post",
+        "parameters": [
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Tier",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Tier"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReembedRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/pipeline/arxiv": {
       "post": {
         "tags": [
@@ -6749,6 +8481,172 @@
                 "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pipeline/download-batch": {
+      "post": {
+        "tags": [
+          "pipeline"
+        ],
+        "summary": "Start Download Batch",
+        "description": "One download-only ingest_pipeline task over the given slices (see DownloadBatchRequest);\n422 before a task exists on the ingest host, which never downloads.",
+        "operationId": "start_download_batch_api_pipeline_download_batch_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DownloadBatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pipeline/arxiv/runs/{task_id}/papers": {
+      "get": {
+        "tags": [
+          "pipeline"
+        ],
+        "summary": "Arxiv Run Papers",
+        "description": "The papers one arXiv daily-update run touched, by kind, from the files the run wrote\n(its frozen selection and its preindex report), titled from SQL.",
+        "operationId": "arxiv_run_papers_api_pipeline_arxiv_runs__task_id__papers_get",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Task Id"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "enum": [
+                "new",
+                "replaced",
+                "withdrawn",
+                "revived",
+                "html_missing",
+                "convert_rejected"
+              ],
+              "type": "string",
+              "description": "new: first indexed; replaced: a new version replaced the text; withdrawn / revived: the withdrawn flag turned on / off; html_missing: arXiv has no HTML yet; convert_rejected: the HTML has no usable article and is not retried",
+              "title": "Kind"
+            },
+            "description": "new: first indexed; replaced: a new version replaced the text; withdrawn / revived: the withdrawn flag turned on / off; html_missing: arXiv has no HTML yet; convert_rejected: the HTML has no usable article and is not retried"
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Id"
+            }
+          },
+          {
+            "name": "X-Retrival-User-Tier",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Retrival-User-Tier"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArxivRunPapersResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Internal authentication is required."
+          },
+          "403": {
+            "description": "Internal admin tier is required."
+          },
+          "404": {
+            "description": "The task is not an arXiv delta run."
           },
           "422": {
             "description": "Validation Error",
@@ -7705,7 +9603,7 @@
               }
             ],
             "title": "Execution Mode",
-            "description": "Where embed runs: local GPU, 'host' = the ssh embed host named by ssh_target (deploy/compute88/embed_hosts.json), or remote (kss)."
+            "description": "Where embed runs: this backend's vLLM embedding service (default, 'local'), 'host' = the ssh embed host named by ssh_target (deploy/compute88/embed_hosts.json), or the retired kss 'remote' topology."
           },
           "ssh_target": {
             "anyOf": [
@@ -7765,6 +9663,122 @@
         ],
         "title": "ArxivIngestRequest",
         "description": "Start one ingest_pipeline task per arXiv batch (~2,000 papers) of the\ngiven months; they stream through the stages together."
+      },
+      "ArxivRunPaper": {
+        "properties": {
+          "paper_id": {
+            "type": "string",
+            "title": "Paper Id"
+          },
+          "arxiv_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Arxiv Id"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "source_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Version"
+          },
+          "withdrawn": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Withdrawn"
+          }
+        },
+        "type": "object",
+        "required": [
+          "paper_id"
+        ],
+        "title": "ArxivRunPaper"
+      },
+      "ArxivRunPapersResponse": {
+        "properties": {
+          "task_id": {
+            "type": "integer",
+            "title": "Task Id"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "new",
+              "replaced",
+              "withdrawn",
+              "revived",
+              "html_missing",
+              "convert_rejected"
+            ],
+            "title": "Kind"
+          },
+          "offset": {
+            "type": "integer",
+            "title": "Offset"
+          },
+          "limit": {
+            "type": "integer",
+            "title": "Limit"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total",
+            "description": "Papers of this kind in the run"
+          },
+          "counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Counts",
+            "description": "Papers per kind, for the tab labels"
+          },
+          "papers": {
+            "items": {
+              "$ref": "#/components/schemas/ArxivRunPaper"
+            },
+            "type": "array",
+            "title": "Papers"
+          }
+        },
+        "type": "object",
+        "required": [
+          "task_id",
+          "kind",
+          "offset",
+          "limit",
+          "total",
+          "counts",
+          "papers"
+        ],
+        "title": "ArxivRunPapersResponse"
       },
       "BatchIndexResponse": {
         "properties": {
@@ -8277,6 +10291,103 @@
         ],
         "title": "CodeFileIn"
       },
+      "CodeHealthRequest": {
+        "properties": {
+          "project": {
+            "type": "string",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Project"
+          },
+          "path_glob": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path Glob"
+          },
+          "include_misplaced": {
+            "type": "boolean",
+            "title": "Include Misplaced",
+            "default": true
+          },
+          "include_dead_code": {
+            "type": "boolean",
+            "title": "Include Dead Code",
+            "default": true
+          },
+          "include_doc_staleness": {
+            "type": "boolean",
+            "title": "Include Doc Staleness",
+            "default": true
+          },
+          "include_alerts": {
+            "type": "boolean",
+            "title": "Include Alerts",
+            "default": true
+          },
+          "max_results": {
+            "type": "integer",
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Max Results",
+            "default": 20
+          },
+          "max_chunks": {
+            "type": "integer",
+            "maximum": 25000.0,
+            "minimum": 100.0,
+            "title": "Max Chunks",
+            "default": 10000
+          },
+          "min_dir_files": {
+            "type": "integer",
+            "maximum": 50.0,
+            "minimum": 2.0,
+            "title": "Min Dir Files",
+            "default": 3
+          },
+          "foreign_share_threshold": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Foreign Share Threshold",
+            "default": 0.75
+          },
+          "margin_threshold": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Margin Threshold",
+            "default": 0.1
+          },
+          "exclude_globs": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "maxItems": 100
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exclude Globs"
+          }
+        },
+        "type": "object",
+        "required": [
+          "project"
+        ],
+        "title": "CodeHealthRequest"
+      },
       "CodeHit": {
         "properties": {
           "path": {
@@ -8446,6 +10557,18 @@
               }
             ],
             "title": "Finished At"
+          },
+          "scope_notice": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scope Notice",
+            "description": "Server-decided, deliver-once message about this scope (e.g. duplicate code found after its last index). Present on exactly one response per result; clients show it verbatim above their output and keep no state."
           }
         },
         "type": "object",
@@ -8559,6 +10682,12 @@
             "maxItems": 100000,
             "title": "Removed Paths",
             "description": "Incremental only: exact repo-relative paths known to have been deleted. Filesystem watchers use this without enumerating a full manifest. Changed files in `files` take precedence over this list."
+          },
+          "removed_paths_complete": {
+            "type": "boolean",
+            "title": "Removed Paths Complete",
+            "description": "Incremental only: `removed_paths` lists EVERY file to delete, computed by the client against this scope's catalog inventory. The server then does not enumerate the project's paths in Qdrant to find removals; the delete-safety valve compares `manifest` with the catalog instead. Servers that predate the flag ignore it and reconcile `manifest` against Qdrant as before, so a client sends both.",
+            "default": false
           },
           "report": {
             "anyOf": [
@@ -8770,6 +10899,30 @@
             "title": "Scope Aliases",
             "description": "Legacy case-variant Windows scope spellings included for compatibility."
           },
+          "resolved_scope": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Scope",
+            "description": "Set when the requested directory had no index of its own and the search ran in this indexed ancestor scope instead. Null when the requested scope itself was searched."
+          },
+          "resolved_path_prefix": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Path Prefix",
+            "description": "With resolved_scope: the requested directory relative to that ancestor. Only files below it were searched, and path_glob is relative to it."
+          },
           "scope_snapshot_state": {
             "type": "string",
             "enum": [
@@ -8811,6 +10964,18 @@
             ],
             "title": "Previous Completed Snapshot Available",
             "description": "During preparation, whether a previous completed snapshot is known to exist."
+          },
+          "scope_notice": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scope Notice",
+            "description": "Server-decided, deliver-once message about this scope (e.g. duplicate code found after its last index). Present on exactly one response per result; clients show it verbatim above their output and keep no state."
           },
           "timings_ms": {
             "$ref": "#/components/schemas/CodeSearchTimingsMs"
@@ -8889,6 +11054,136 @@
         "type": "object",
         "title": "CodeSearchTimingsMs",
         "description": "Per-phase wall time in milliseconds (F2-b). A phase this request never ran\n(e.g. ``rerank`` when ``rerank=false``, ``fuse`` on a single-leg search) is null,\nnever 0 — 0 would misrepresent \"ran instantly\" as \"did not run\"."
+      },
+      "CodeToPapersRequest": {
+        "properties": {
+          "project": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project"
+          },
+          "path_glob": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path Glob"
+          },
+          "code": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 50
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Language"
+          },
+          "include_papers": {
+            "type": "boolean",
+            "title": "Include Papers",
+            "default": true
+          },
+          "include_arxiv": {
+            "type": "boolean",
+            "title": "Include Arxiv",
+            "default": true
+          },
+          "venue": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Venue"
+          },
+          "year": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Year"
+          },
+          "top_k": {
+            "type": "integer",
+            "maximum": 50.0,
+            "minimum": 1.0,
+            "title": "Top K",
+            "default": 10
+          },
+          "max_code_chunks": {
+            "type": "integer",
+            "maximum": 24.0,
+            "minimum": 1.0,
+            "title": "Max Code Chunks",
+            "default": 16
+          },
+          "per_chunk_k": {
+            "type": "integer",
+            "maximum": 50.0,
+            "minimum": 5.0,
+            "title": "Per Chunk K",
+            "default": 20
+          },
+          "sim_threshold": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Sim Threshold",
+            "default": 0.42
+          },
+          "agg": {
+            "type": "string",
+            "enum": [
+              "coverage",
+              "maxsim"
+            ],
+            "title": "Agg",
+            "default": "coverage"
+          }
+        },
+        "type": "object",
+        "title": "CodeToPapersRequest"
       },
       "CrawlRecordListResponse": {
         "properties": {
@@ -9201,6 +11496,103 @@
         ],
         "title": "CrawlUrlsRequest",
         "description": "URL爬取请求"
+      },
+      "CrossPrivateReuseRequest": {
+        "properties": {
+          "project": {
+            "type": "string",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Project"
+          },
+          "path_glob": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path Glob"
+          },
+          "threshold": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Threshold",
+            "default": 0.9
+          },
+          "min_shared_chunks": {
+            "type": "integer",
+            "maximum": 50.0,
+            "minimum": 1.0,
+            "title": "Min Shared Chunks",
+            "default": 2
+          },
+          "max_pairs": {
+            "type": "integer",
+            "maximum": 200.0,
+            "minimum": 1.0,
+            "title": "Max Pairs",
+            "default": 20
+          },
+          "max_chunks": {
+            "type": "integer",
+            "maximum": 5000.0,
+            "minimum": 1.0,
+            "title": "Max Chunks",
+            "default": 2000
+          },
+          "exclude_globs": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "maxItems": 100
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exclude Globs"
+          }
+        },
+        "type": "object",
+        "required": [
+          "project"
+        ],
+        "title": "CrossPrivateReuseRequest"
+      },
+      "DocStalenessRequest": {
+        "properties": {
+          "project": {
+            "type": "string",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Project"
+          },
+          "include_archive": {
+            "type": "boolean",
+            "title": "Include Archive",
+            "default": false
+          },
+          "max_docs": {
+            "type": "integer",
+            "maximum": 200.0,
+            "minimum": 1.0,
+            "title": "Max Docs",
+            "default": 80
+          }
+        },
+        "type": "object",
+        "required": [
+          "project"
+        ],
+        "title": "DocStalenessRequest"
       },
       "DocumentActionResponse": {
         "properties": {
@@ -9577,6 +11969,59 @@
         "type": "object",
         "title": "DocumentUpdateRequest",
         "description": "文档更新请求"
+      },
+      "DownloadBatchRequest": {
+        "properties": {
+          "targets": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Targets",
+            "description": "Manifest slices CONF:YEAR as in the manifest, e.g. [\"ECCV:2024\", \"IEEE S&P:2023\"]."
+          },
+          "min_interval_seconds": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 600.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Interval Seconds",
+            "description": "Seconds between two requests (default 3)."
+          },
+          "host_cooldown_seconds": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 3600.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Cooldown Seconds",
+            "description": "First cooldown of a refusing host, doubling per refusal (default 300)."
+          },
+          "collect": {
+            "type": "boolean",
+            "title": "Collect",
+            "description": "Collect first: slices with no manifest rows on this host are collected from their publishers into the manifest (backup first) before the download. Slices that already have rows are not re-collected.",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "targets"
+        ],
+        "title": "DownloadBatchRequest",
+        "description": "Download the PDFs of several manifest slices as one ingest_pipeline task.\n\nOne serial queue that alternates download hosts (and venues), cools down a\nhost that refuses, and holds the shared ``net`` lock; ingest of each slice\nis a separate /ingest run later. Refused (422) on a host that never\ndownloads: the ingest host only receives what cfscan put in the 115 volume."
       },
       "EmbedRequest": {
         "properties": {
@@ -10327,9 +12772,9 @@
           "min_check_interval_s": {
             "type": "integer",
             "maximum": 3600.0,
-            "minimum": 0.0,
+            "minimum": 300.0,
             "title": "Min Check Interval S",
-            "default": 10
+            "default": 300
           }
         },
         "type": "object",
@@ -10407,8 +12852,8 @@
               "host"
             ],
             "title": "Execution Mode",
-            "description": "Where the GPU stages (extract/embed) run. 'remote' (default): KSS-style ssh + SMB + ship.sh — the original split topology. 'local': self-hosted, GPU work runs ON this box via local subprocesses (no ssh/SMB/ship.sh) — use when the orchestrator runs on the GPU machine itself (4090, W106). 'host' (arXiv only): embed on the ssh embed host named by ssh_target (deploy/compute88/embed_hosts.json). download/preindex/ingest run local in every mode.",
-            "default": "remote"
+            "description": "Where the GPU stages (extract/embed) run. 'local' (default): GPU work runs ON this box via local subprocesses (no ssh/SMB/ship.sh, W106). 'remote': retired KSS-style ssh + SMB + ship.sh topology, kept only for explicit reuse; its SMB tree no longer exists. 'host': embed (and, for a host with a 'marker' block, extract) on the ssh host named by ssh_target (deploy/compute88/embed_hosts.json). download/preindex/ingest run local in every mode.",
+            "default": "local"
           },
           "start_stage": {
             "anyOf": [
@@ -10467,6 +12912,19 @@
             ],
             "title": "Shard End",
             "description": "Required only when start_stage='ingest': final externally supplied vector shard number, exclusive. Must be greater than shard_start."
+          },
+          "options": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Options",
+            "description": "Per-run options handed to the stage context and stored in the task params, so a retry or restart resumes with the same values. Keys are defined by the venue's pipeline (arXiv: batch/delta options; the delta's source is 'volume' (the default; 'local' is refused, this host never downloads) and imports the bundles the downloading host (cfscan) left in the 115 volume options.volume (default /cfs-arxiv) and waits up to receive_deadline_hours (default 6) for a run to finish; Papers-Download: refused on this host; conferences: the PDFs are copied from a 115 volume on this host's OpenList node (options.volume, default /cfs-tier1; options.volume_prefix, default '<conference lower>/<year>'), and the volume has to hold them first (cfscan downloads them there, and leaves a record for every paper it tried and could not get: a slice whose missing papers were all tried goes on, and they stay on the refill list); download_from = 'volume' (the default) or 'push' (waits for the PDFs that the producing host pushes with scripts/sync/push_slice_bundle.py), 'local' is refused: this host never downloads; extract_from = 'push' likewise for Markdown; receive_poll_seconds); other unknown keys are ignored."
           }
         },
         "type": "object",
@@ -10848,7 +13306,8 @@
               "queued",
               "running",
               "completed",
-              "failed"
+              "failed",
+              "cancelled"
             ],
             "title": "Status"
           },
@@ -10922,6 +13381,13 @@
               }
             ],
             "title": "Finished At"
+          },
+          "skipped_binary": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Skipped Binary"
           }
         },
         "type": "object",
@@ -11023,6 +13489,13 @@
               }
             ],
             "title": "Client Job Id"
+          },
+          "client": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Client",
+            "default": "mcp"
           }
         },
         "type": "object",
@@ -11838,6 +14311,42 @@
             ],
             "title": "Notice",
             "description": "Set only on an empty result that needs explaining — e.g. a path_glob that matched 0 docs while the scope DOES have docs (tells the user the glob is scope-relative and their depth is wrong)."
+          },
+          "resolved_scope": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Scope",
+            "description": "Set when the requested directory had no index of its own and the search ran in this indexed ancestor scope instead. Null when the requested scope itself was searched."
+          },
+          "resolved_path_prefix": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Path Prefix",
+            "description": "With resolved_scope: the requested directory relative to that ancestor. Only docs below it were searched (and path_glob is relative to it); the ancestor's memory entries and .conversations/ segments still take part."
+          },
+          "scope_notice": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scope Notice",
+            "description": "Server-decided, deliver-once message about this scope (e.g. duplicate code found after its last index). Present on exactly one response per result; clients show it verbatim above their output and keep no state."
           }
         },
         "type": "object",
@@ -12187,6 +14696,102 @@
           "detail"
         ],
         "title": "MedicalDownloadUnavailableResponse"
+      },
+      "OssReferenceRequest": {
+        "properties": {
+          "project": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project"
+          },
+          "path_glob": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path Glob"
+          },
+          "code": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code"
+          },
+          "source_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 100,
+            "title": "Source Ids"
+          },
+          "domains": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 50,
+            "title": "Domains"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 50
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Language"
+          },
+          "threshold": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Threshold",
+            "default": 0.78
+          },
+          "top_k": {
+            "type": "integer",
+            "maximum": 50.0,
+            "minimum": 1.0,
+            "title": "Top K",
+            "default": 10
+          },
+          "max_chunks": {
+            "type": "integer",
+            "maximum": 24.0,
+            "minimum": 1.0,
+            "title": "Max Chunks",
+            "default": 16
+          },
+          "rerank": {
+            "type": "boolean",
+            "title": "Rerank",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "OssReferenceRequest"
       },
       "PaperBatchDownloadRequest": {
         "properties": {
@@ -12754,6 +15359,17 @@
             "type": "string",
             "title": "Mode",
             "default": "hybrid"
+          },
+          "rerank_backend": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rerank Backend"
           }
         },
         "type": "object",
@@ -12796,6 +15412,28 @@
               }
             ],
             "title": "Domain"
+          },
+          "anti_pattern": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Anti Pattern"
+          },
+          "applies_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Applies To"
           },
           "helpful": {
             "type": "integer",
@@ -12945,6 +15583,32 @@
             ],
             "title": "Domain",
             "description": "可选领域标签。"
+          },
+          "anti_pattern": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Anti Pattern",
+            "description": "可选确定性反模式正则（ReDoS 校验；命中时由 Mistake Guard 零误报提醒）。"
+          },
+          "applies_to": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Applies To",
+            "description": "可选作用域相对路径 glob（逗号分隔，如 core/storage/*.py）。"
           }
         },
         "type": "object",
@@ -14067,6 +16731,129 @@
         "title": "QueryChunk",
         "description": "查询文档被切成的一段。idx 是它在文档里的顺序位置。"
       },
+      "ReembedRequest": {
+        "properties": {
+          "collection": {
+            "type": "string",
+            "title": "Collection",
+            "description": "The collection family the scope works on, e.g. 'papers'."
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope",
+            "description": "A preset: code_chunks:truncated, public_code_chunks:truncated, code_chunks:align, public_code_chunks:align, journal_chunks:rebuild, papers:uploads, papers:pipeline, arxiv:all. Its prefix must equal `collection`."
+          },
+          "ssh_target": {
+            "type": "string",
+            "title": "Ssh Target",
+            "description": "Embed host (deploy/compute88/embed_hosts.json; resource gpu-<host>), or 'local' to embed on this backend's vLLM embedding service (resource embed-service; no GPU of its own).",
+            "default": "arc99"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "collection",
+          "scope"
+        ],
+        "title": "ReembedRequest",
+        "description": "Start one named re-embed scope (``reembed_pipeline``); there are no free-form filters."
+      },
+      "ResearchRadarRunRequest": {
+        "properties": {
+          "delta_task_id": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delta Task Id"
+          },
+          "all_owners": {
+            "type": "boolean",
+            "title": "All Owners",
+            "default": false
+          },
+          "force": {
+            "type": "boolean",
+            "title": "Force",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "ResearchRadarRunRequest"
+      },
+      "ResearchRadarWatchCreateRequest": {
+        "properties": {
+          "project": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project"
+          },
+          "topic_query": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 4000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Topic Query"
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label"
+          },
+          "min_score": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Score"
+          },
+          "max_papers": {
+            "type": "integer",
+            "maximum": 50.0,
+            "minimum": 1.0,
+            "title": "Max Papers",
+            "default": 5
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "ResearchRadarWatchCreateRequest"
+      },
       "RetrievalMethod": {
         "type": "string",
         "enum": [
@@ -14076,6 +16863,808 @@
         ],
         "title": "RetrievalMethod",
         "description": "检索方法"
+      },
+      "ReviewPitfallsRequest": {
+        "properties": {
+          "query": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 8000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Query"
+          },
+          "project": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project"
+          },
+          "path_glob": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path Glob"
+          },
+          "venue": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Venue"
+          },
+          "year": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Year"
+          },
+          "top_k": {
+            "type": "integer",
+            "maximum": 30.0,
+            "minimum": 1.0,
+            "title": "Top K",
+            "default": 10
+          },
+          "rerank": {
+            "type": "boolean",
+            "title": "Rerank",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "ReviewPitfallsRequest"
+      },
+      "ScheduleCreateRequest": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Key"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Title"
+          },
+          "trigger": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Trigger"
+          },
+          "params": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Params"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          },
+          "catchup": {
+            "type": "string",
+            "title": "Catchup",
+            "default": "latest"
+          },
+          "misfire_grace_s": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Misfire Grace S"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "kind",
+          "title",
+          "trigger"
+        ],
+        "title": "ScheduleCreateRequest"
+      },
+      "ScheduleDeleteResponse": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "deleted": {
+            "type": "boolean",
+            "title": "Deleted",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "title": "ScheduleDeleteResponse"
+      },
+      "ScheduleFireResponse": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "enqueued | skipped | noop"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Id"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "title": "ScheduleFireResponse"
+      },
+      "ScheduleKindDefault": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "title": "Key"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "trigger": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Trigger"
+          },
+          "params": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Params"
+          },
+          "catchup": {
+            "type": "string",
+            "title": "Catchup"
+          },
+          "misfire_grace_s": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Misfire Grace S"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "title",
+          "trigger",
+          "params",
+          "catchup",
+          "enabled"
+        ],
+        "title": "ScheduleKindDefault"
+      },
+      "ScheduleKindResponse": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "params_schema": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Params Schema",
+            "description": "JSON Schema of the kind's parameters"
+          },
+          "defaults": {
+            "items": {
+              "$ref": "#/components/schemas/ScheduleKindDefault"
+            },
+            "type": "array",
+            "title": "Defaults"
+          },
+          "retry": {
+            "$ref": "#/components/schemas/ScheduleRetryPolicy"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "title",
+          "params_schema",
+          "defaults",
+          "retry"
+        ],
+        "title": "ScheduleKindResponse"
+      },
+      "ScheduleMetric": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "unit": {
+            "type": "string",
+            "title": "Unit",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "ScheduleMetric",
+        "description": "One labelled gauge on a schedule card."
+      },
+      "SchedulePatchRequest": {
+        "properties": {
+          "title": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enabled"
+          },
+          "trigger": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trigger"
+          },
+          "params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Params"
+          },
+          "catchup": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Catchup"
+          },
+          "misfire_grace_s": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Misfire Grace S"
+          }
+        },
+        "type": "object",
+        "title": "SchedulePatchRequest",
+        "description": "Only the fields present in the body change."
+      },
+      "SchedulePreviewRequest": {
+        "properties": {
+          "trigger": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Trigger"
+          },
+          "count": {
+            "type": "integer",
+            "maximum": 20.0,
+            "minimum": 1.0,
+            "title": "Count",
+            "default": 5
+          }
+        },
+        "type": "object",
+        "required": [
+          "trigger"
+        ],
+        "title": "SchedulePreviewRequest"
+      },
+      "SchedulePreviewResponse": {
+        "properties": {
+          "next_fire_times": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Next Fire Times",
+            "description": "ISO-8601 with the trigger's UTC offset"
+          }
+        },
+        "type": "object",
+        "required": [
+          "next_fire_times"
+        ],
+        "title": "SchedulePreviewResponse"
+      },
+      "ScheduleResponse": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "key": {
+            "type": "string",
+            "title": "Key"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          },
+          "system": {
+            "type": "boolean",
+            "title": "System"
+          },
+          "trigger_json": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Trigger Json",
+            "description": "daily | weekly | interval, with timezone"
+          },
+          "params_json": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Params Json"
+          },
+          "catchup": {
+            "type": "string",
+            "title": "Catchup",
+            "description": "latest | skip"
+          },
+          "misfire_grace_s": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Misfire Grace S",
+            "description": "null = the kind's default"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          },
+          "next_run_time": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Run Time",
+            "description": "From the engine; null while paused or engine idle"
+          },
+          "next_fire_times": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Next Fire Times",
+            "description": "Next 5 slots, ISO-8601 with offset"
+          },
+          "last_tick": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScheduleTickResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "running_task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScheduleRunningTask"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "metrics": {
+            "items": {
+              "$ref": "#/components/schemas/ScheduleMetric"
+            },
+            "type": "array",
+            "title": "Metrics"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "key",
+          "kind",
+          "title",
+          "enabled",
+          "system",
+          "trigger_json",
+          "params_json",
+          "catchup"
+        ],
+        "title": "ScheduleResponse"
+      },
+      "ScheduleRetryPolicy": {
+        "properties": {
+          "max_retries": {
+            "type": "integer",
+            "title": "Max Retries"
+          },
+          "base_delay_s": {
+            "type": "integer",
+            "title": "Base Delay S"
+          },
+          "backoff": {
+            "type": "number",
+            "title": "Backoff"
+          },
+          "max_delay_s": {
+            "type": "integer",
+            "title": "Max Delay S"
+          }
+        },
+        "type": "object",
+        "required": [
+          "max_retries",
+          "base_delay_s",
+          "backoff",
+          "max_delay_s"
+        ],
+        "title": "ScheduleRetryPolicy"
+      },
+      "ScheduleRunningTask": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "task_type": {
+            "type": "string",
+            "title": "Task Type"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "progress": {
+            "type": "integer",
+            "title": "Progress",
+            "default": 0
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total",
+            "default": 0
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At",
+            "description": "RFC 3339 with offset"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "task_type",
+          "status"
+        ],
+        "title": "ScheduleRunningTask"
+      },
+      "ScheduleTaskBrief": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "completed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At"
+          },
+          "result_json": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result Json"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "status"
+        ],
+        "title": "ScheduleTaskBrief",
+        "description": "The Task a tick started, as of now."
+      },
+      "ScheduleTickResponse": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "schedule_id": {
+            "type": "integer",
+            "title": "Schedule Id"
+          },
+          "scheduled_for": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scheduled For",
+            "description": "The slot the trigger was due, UTC ISO-8601"
+          },
+          "fired_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fired At"
+          },
+          "trigger": {
+            "type": "string",
+            "title": "Trigger",
+            "description": "cron | manual | retry"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "enqueued | skipped | missed | error"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Id"
+          },
+          "attempt": {
+            "type": "integer",
+            "title": "Attempt",
+            "default": 0
+          },
+          "task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScheduleTaskBrief"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "schedule_id",
+          "trigger",
+          "status"
+        ],
+        "title": "ScheduleTickResponse"
       },
       "ScopeConflict": {
         "properties": {
@@ -14220,6 +17809,12 @@
             "type": "boolean",
             "title": "Include Preprints",
             "description": "是否混入 arXiv 预印本（venue_tier=preprint）。默认不混入；只检索预印本请用 /api/arxiv/search。已按 venue_tier / paper_ids / doc_ids / venue=arXiv 限定范围的请求不受此项影响。",
+            "default": false
+          },
+          "include_withdrawn": {
+            "type": "boolean",
+            "title": "Include Withdrawn",
+            "description": "是否包含已撤稿的 arXiv 预印本。默认排除；按 paper_ids / doc_ids 限定的请求不受此项影响，仍能找到撤稿论文。命中的 metadata.withdrawn 标记撤稿。",
             "default": false
           },
           "title_only": {
@@ -15301,6 +18896,98 @@
           "edges"
         ],
         "title": "TaskWorkflowResponse"
+      },
+      "TestGapRequest": {
+        "properties": {
+          "project": {
+            "type": "string",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Project"
+          },
+          "path_glob": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path Glob"
+          },
+          "min_lines": {
+            "type": "integer",
+            "maximum": 500.0,
+            "minimum": 1.0,
+            "title": "Min Lines",
+            "default": 10
+          },
+          "semantic_threshold": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Semantic Threshold",
+            "default": 0.68
+          },
+          "max_results": {
+            "type": "integer",
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Max Results",
+            "default": 20
+          },
+          "max_prod_chunks": {
+            "type": "integer",
+            "maximum": 5000.0,
+            "minimum": 50.0,
+            "title": "Max Prod Chunks",
+            "default": 3000
+          },
+          "max_test_chunks": {
+            "type": "integer",
+            "maximum": 12000.0,
+            "minimum": 50.0,
+            "title": "Max Test Chunks",
+            "default": 8000
+          },
+          "exclude_globs": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "maxItems": 100
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exclude Globs"
+          },
+          "test_globs": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "maxItems": 50
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Test Globs"
+          }
+        },
+        "type": "object",
+        "required": [
+          "project"
+        ],
+        "title": "TestGapRequest"
       },
       "UploadDocumentResponse": {
         "properties": {
