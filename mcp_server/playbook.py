@@ -115,7 +115,10 @@ class PlaybookStore:
             return c.execute("SELECT * FROM bullets").fetchall()
 
     async def add_bullet(self, content: str, section: str = "insights",
-                         domain: Optional[str] = None) -> Bullet:
+                         domain: Optional[str] = None,
+                         anti_pattern: Optional[str] = None,
+                         applies_to: Optional[str] = None) -> Bullet:
+        del anti_pattern, applies_to  # Local SQLite fallback does not evaluate server-side guard rules.
         content = (content or "").strip()
         if not content:
             raise ValueError("bullet content must be non-empty")

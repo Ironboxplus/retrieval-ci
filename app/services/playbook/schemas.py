@@ -14,6 +14,14 @@ class PlaybookRecordRequest(BaseModel):
     section: str = Field(default="insights", min_length=1, max_length=50,
                          description="patterns|best_practices|insights|failure_mode。")
     domain: str | None = Field(default=None, max_length=200, description="可选领域标签。")
+    anti_pattern: str | None = Field(
+        default=None, max_length=256,
+        description="可选确定性反模式正则（ReDoS 校验；命中时由 Mistake Guard 零误报提醒）。",
+    )
+    applies_to: str | None = Field(
+        default=None, max_length=500,
+        description="可选作用域相对路径 glob（逗号分隔，如 core/storage/*.py）。",
+    )
     # owner is resolved server-side from the gateway header / LAN identity
     # (see app/api/identity.resolve_owner) — never trusted from the request body.
 
@@ -48,6 +56,8 @@ class PlaybookBulletResponse(BaseModel):
     content: str
     section: str
     domain: str | None = None
+    anti_pattern: str | None = None
+    applies_to: str | None = None
     helpful: int = 0
     harmful: int = 0
     score: float | None = None   # cosine similarity; set only on search results
