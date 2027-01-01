@@ -475,7 +475,8 @@ class RetrievalClient:
     def __init__(self, base_url: str = "http://127.0.0.1:8000",
                  client: Optional[httpx.AsyncClient] = None,
                  timeout: float | httpx.Timeout = DEFAULT_TIMEOUT,
-                 api_key: Optional[str] = None):
+                 api_key: Optional[str] = None,
+                 compress_requests: bool = True):
         self.base_url = base_url.rstrip("/")
         self._client = client
         self._timeout = _coerce_timeout(timeout)
@@ -485,8 +486,9 @@ class RetrievalClient:
         # talking straight to the compute box (no auth), the original behavior.
         self._auth_headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         # None = not yet known; set from the backend's `Accept-Encoding` response
-        # header (RFC 7694) or from the first rejected compressed body.
-        self._server_accepts_zstd: bool | None = None
+        # header (RFC 7694) or from the first rejected compressed body. False disables
+        # request-body compression explicitly (used by in-process ASGITransport callers).
+        self._server_accepts_zstd: bool | None = None if compress_requests else False
 
     def _http(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -570,6 +572,7 @@ class RetrievalClient:
         method: str = "hybrid",
         paper_ids: Optional[list[str]] = None,
         source_type: Optional[str] = None,
+        include_withdrawn: bool = False,
     ) -> dict:
         """Hybrid (BGE-M3 dense+sparse RRF + cross-encoder rerank) search over the
         whole corpus. Results come back grouped by paper, ranked by best chunk."""
@@ -590,6 +593,8 @@ class RetrievalClient:
             payload["paper_ids"] = paper_ids
         if source_type:
             payload["source_type"] = source_type
+        if include_withdrawn:
+            payload["include_withdrawn"] = True
         return await self._post("/api/search", payload)
 
     async def search_within_paper(self, paper_id: str, query: str, top_k: int = 50) -> dict:
@@ -913,13 +918,20 @@ class RetrievalClient:
         project: str | None = None,
         kind: str | None = None,
         detail: bool = False,
+        lean: bool = False,
+        project_contains: str | None = None,
     ) -> dict:
         params = {k: v for k, v in
-                  {"host": host, "project": project, "kind": kind}.items() if v is not None}
+                  {"host": host, "project": project, "kind": kind,
+                   "project_contains": project_contains}.items() if v is not None}
         # The endpoint defaults to a SUMMARY (no per-file tree); ask for detail only when the
         # caller needs the per-file content hashes (the incremental-index diff baseline).
         if detail:
             params["detail"] = True
+            if lean:
+                # Only the compared columns; a backend that predates it ignores the flag
+                # and returns the full tree, which flattens identically.
+                params["lean"] = True
         return await self._get("/api/index/inventory", params)
 
     async def scope_overlap(
@@ -950,12 +962,25 @@ class RetrievalClient:
 
     # ---- ACE playbook (server-side, per-user) ----
 
-    async def playbook_record(self, *, project_slug: str, content: str,
-                              section: str = "insights", domain: str | None = None) -> dict:
-        return await self._post("/api/playbook/bullets", {
+    async def playbook_record(
+        self,
+        *,
+        project_slug: str,
+        content: str,
+        section: str = "insights",
+        domain: str | None = None,
+        anti_pattern: str | None = None,
+        applies_to: str | None = None,
+    ) -> dict:
+        payload: dict[str, Any] = {
             "project_slug": project_slug, "content": content,
             "section": section, "domain": domain,
-        })
+        }
+        if anti_pattern is not None:
+            payload["anti_pattern"] = anti_pattern
+        if applies_to is not None:
+            payload["applies_to"] = applies_to
+        return await self._post("/api/playbook/bullets", payload)
 
     async def playbook_search(self, *, project_slug: str, query: str,
                               top_k: int = 5, domain: str | None = None) -> dict:
@@ -1090,6 +1115,7 @@ class RetrievalClient:
                          files: list[dict], incremental: bool = False,
                          manifest: list[str] | None = None,
                          removed_paths: list[str] | None = None,
+                         removed_paths_complete: bool = False,
                          report: dict | None = None,
                          client_job_id: str | None = None) -> dict:
         # Async since W156: returns 202 {job_id, status, ...} — poll code_index_job.
@@ -1107,6 +1133,11 @@ class RetrievalClient:
             payload["manifest"] = manifest
         if removed_paths:
             payload["removed_paths"] = removed_paths
+        if removed_paths_complete:
+            # removed_paths is every deletion, diffed against the catalog inventory, so
+            # the server skips its Qdrant path enumeration. The manifest is still sent for
+            # a backend that predates the flag.
+            payload["removed_paths_complete"] = True
         if report is not None:
             payload["report"] = report
         return await self._post("/api/code/index", payload)
@@ -1124,7 +1155,11 @@ class RetrievalClient:
         Returns {removed_entries, deleted_vectors, catalog_removed}."""
         return await self._delete("/api/journal/docs", {"project_slug": project_slug})
 
-    async def code_index_job(self, job_id: str) -> dict:
+    async def code_index_job(self, job_id: str, *, scope_notice: bool = False) -> dict:
+        """`scope_notice=True` also claims the scope's deliver-once message; leave it off
+        for progress polling so a message meant for a person is not consumed."""
+        if scope_notice:
+            return await self._get(f"/api/code/jobs/{job_id}", {"scope_notice": "true"})
         return await self._get(f"/api/code/jobs/{job_id}")
 
     async def code_index_jobs(self, *, project: str | None = None,
@@ -1184,6 +1219,260 @@ class RetrievalClient:
         if exclude_globs is not None:
             payload["exclude_globs"] = exclude_globs
         return await self._post("/api/code/duplicates", payload)
+
+    # ---- code & research intelligence (Modules 1–7) ----
+
+    async def code_alerts(self, *, project: str) -> dict:
+        return await self._get("/api/code/analysis/alerts", {"project": project})
+
+    async def code_doc_staleness(
+        self, *, project: str, include_archive: bool = False, max_docs: int = 80,
+    ) -> dict:
+        return await self._post("/api/code/doc-staleness", {
+            "project": project,
+            "include_archive": include_archive,
+            "max_docs": max_docs,
+        })
+
+    async def code_match_papers(
+        self,
+        *,
+        project: str | None = None,
+        path_glob: str | None = None,
+        code: str | None = None,
+        language: str | None = None,
+        include_papers: bool = True,
+        include_arxiv: bool = True,
+        venue: str | None = None,
+        year: int | list[int] | None = None,
+        top_k: int = 10,
+        max_code_chunks: int = 16,
+        sim_threshold: float = 0.42,
+        agg: str = "coverage",
+    ) -> dict:
+        payload: dict[str, Any] = {
+            "include_papers": include_papers,
+            "include_arxiv": include_arxiv,
+            "top_k": top_k,
+            "max_code_chunks": max_code_chunks,
+            "sim_threshold": sim_threshold,
+            "agg": agg,
+        }
+        if project is not None:
+            payload["project"] = project
+        if path_glob:
+            payload["path_glob"] = path_glob
+        if code is not None:
+            payload["code"] = code
+        if language:
+            payload["language"] = language
+        if venue:
+            payload["venue"] = venue
+        if year is not None:
+            payload["year"] = year
+        return await self._post("/api/code/match-papers", payload)
+
+    async def code_review_pitfalls(
+        self,
+        *,
+        query: str | None = None,
+        project: str | None = None,
+        path_glob: str | None = None,
+        venue: str | None = None,
+        year: int | list[int] | None = None,
+        top_k: int = 10,
+        rerank: bool = True,
+    ) -> dict:
+        payload: dict[str, Any] = {"top_k": top_k, "rerank": rerank}
+        if query is not None:
+            payload["query"] = query
+        if project is not None:
+            payload["project"] = project
+        if path_glob:
+            payload["path_glob"] = path_glob
+        if venue:
+            payload["venue"] = venue
+        if year is not None:
+            payload["year"] = year
+        return await self._post("/api/code/review-pitfalls", payload)
+
+    async def code_cross_project_reuse(
+        self,
+        *,
+        project: str,
+        path_glob: str | None = None,
+        threshold: float = 0.90,
+        min_shared_chunks: int = 2,
+        max_pairs: int = 20,
+        max_chunks: int = 2000,
+        exclude_globs: list[str] | None = None,
+    ) -> dict:
+        payload: dict[str, Any] = {
+            "project": project,
+            "threshold": threshold,
+            "min_shared_chunks": min_shared_chunks,
+            "max_pairs": max_pairs,
+            "max_chunks": max_chunks,
+        }
+        if path_glob:
+            payload["path_glob"] = path_glob
+        if exclude_globs is not None:
+            payload["exclude_globs"] = exclude_globs
+        return await self._post("/api/code/cross-project-reuse", payload)
+
+    async def code_oss_reference(
+        self,
+        *,
+        project: str | None = None,
+        path_glob: str | None = None,
+        code: str | None = None,
+        source_ids: list[str] | None = None,
+        domains: list[str] | None = None,
+        language: str | None = None,
+        threshold: float = 0.78,
+        top_k: int = 10,
+        max_chunks: int = 16,
+        rerank: bool = False,
+    ) -> dict:
+        payload: dict[str, Any] = {
+            "source_ids": source_ids or [],
+            "domains": domains or [],
+            "threshold": threshold,
+            "top_k": top_k,
+            "max_chunks": max_chunks,
+            "rerank": rerank,
+        }
+        if project is not None:
+            payload["project"] = project
+        if path_glob:
+            payload["path_glob"] = path_glob
+        if code is not None:
+            payload["code"] = code
+        if language:
+            payload["language"] = language
+        return await self._post("/api/code/oss-reference", payload)
+
+    async def code_test_gaps(
+        self,
+        *,
+        project: str,
+        path_glob: str | None = None,
+        min_lines: int = 10,
+        semantic_threshold: float = 0.68,
+        max_results: int = 20,
+        max_prod_chunks: int = 3000,
+        max_test_chunks: int = 8000,
+        exclude_globs: list[str] | None = None,
+        test_globs: list[str] | None = None,
+    ) -> dict:
+        payload: dict[str, Any] = {
+            "project": project,
+            "min_lines": min_lines,
+            "semantic_threshold": semantic_threshold,
+            "max_results": max_results,
+            "max_prod_chunks": max_prod_chunks,
+            "max_test_chunks": max_test_chunks,
+        }
+        if path_glob:
+            payload["path_glob"] = path_glob
+        if exclude_globs is not None:
+            payload["exclude_globs"] = exclude_globs
+        if test_globs is not None:
+            payload["test_globs"] = test_globs
+        return await self._post("/api/code/test-gaps", payload)
+
+    async def code_health(
+        self,
+        *,
+        project: str,
+        path_glob: str | None = None,
+        include_misplaced: bool = True,
+        include_dead_code: bool = True,
+        include_doc_staleness: bool = True,
+        include_alerts: bool = True,
+        max_results: int = 20,
+        max_chunks: int = 10000,
+        min_dir_files: int = 3,
+        foreign_share_threshold: float = 0.75,
+        margin_threshold: float = 0.10,
+        exclude_globs: list[str] | None = None,
+    ) -> dict:
+        payload: dict[str, Any] = {
+            "project": project,
+            "include_misplaced": include_misplaced,
+            "include_dead_code": include_dead_code,
+            "include_doc_staleness": include_doc_staleness,
+            "include_alerts": include_alerts,
+            "max_results": max_results,
+            "max_chunks": max_chunks,
+            "min_dir_files": min_dir_files,
+            "foreign_share_threshold": foreign_share_threshold,
+            "margin_threshold": margin_threshold,
+        }
+        if path_glob:
+            payload["path_glob"] = path_glob
+        if exclude_globs is not None:
+            payload["exclude_globs"] = exclude_globs
+        return await self._post("/api/code/health", payload)
+
+    async def radar_watches(self, *, include_disabled: bool = False) -> dict:
+        return await self._get(
+            "/api/research-radar/watches",
+            {"include_disabled": "true"} if include_disabled else {},
+        )
+
+    async def radar_upsert_watch(
+        self,
+        *,
+        project: str | None = None,
+        topic_query: str | None = None,
+        label: str | None = None,
+        min_score: float | None = None,
+        max_papers: int = 5,
+        enabled: bool = True,
+    ) -> dict:
+        payload: dict[str, Any] = {"max_papers": max_papers, "enabled": enabled}
+        if project is not None:
+            payload["project"] = project
+        if topic_query is not None:
+            payload["topic_query"] = topic_query
+        if label is not None:
+            payload["label"] = label
+        if min_score is not None:
+            payload["min_score"] = min_score
+        return await self._post("/api/research-radar/watches", payload)
+
+    async def radar_delete_watch(self, watch_id: int) -> dict:
+        return await self._delete(f"/api/research-radar/watches/{int(watch_id)}")
+
+    async def radar_run(
+        self,
+        *,
+        delta_task_id: int | None = None,
+        all_owners: bool = False,
+        force: bool = False,
+    ) -> dict:
+        payload: dict[str, Any] = {"all_owners": all_owners, "force": force}
+        if delta_task_id is not None:
+            payload["delta_task_id"] = delta_task_id
+        return await self._post("/api/research-radar/run", payload)
+
+    async def radar_hits(
+        self,
+        *,
+        watch_id: int | None = None,
+        project: str | None = None,
+        delta_task_id: int | None = None,
+        limit: int = 20,
+    ) -> dict:
+        params: dict[str, Any] = {"limit": limit}
+        if watch_id is not None:
+            params["watch_id"] = watch_id
+        if project is not None:
+            params["project"] = project
+        if delta_task_id is not None:
+            params["delta_task_id"] = delta_task_id
+        return await self._get("/api/research-radar/hits", params)
 
 
 # --------------------------------------------------------------------------- #
@@ -1421,7 +1710,8 @@ def format_search_results(resp: dict, max_snippet: int = 280) -> str:
         title = p.get("doc_title") or p.get("title") or "(untitled)"
         score = p.get("max_score", p.get("score", 0.0))
         pid = _result_id(p)
-        lines.append(f"{i}. {title}  [{venue} {year}]  score={score:.3f}")
+        withdrawn = "  [WITHDRAWN]" if meta.get("withdrawn") else ""
+        lines.append(f"{i}. {title}  [{venue} {year}]  score={score:.3f}{withdrawn}")
         lines.append(f"   paper_id: {pid}")
         chunks = p.get("chunks") or []
         if chunks:
