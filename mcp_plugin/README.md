@@ -1,7 +1,36 @@
 # retrieval-mcp
 
-Current release: **0.5.7** (2026-10-13), 35 tools. Platform architecture:
+Current release: **0.5.17** (2026-12-27), 35 full tools / 9 `--local-only` companion tools + direct local CLI. Platform architecture:
 [../overview.md](../overview.md).
+
+`0.5.17` (2026-12-27): pairs cleanly with the embedded Streamable HTTP `/mcp` endpoint (26 remote tools on `http://10.100.100.88:18080/mcp` / `http://10.100.100.111:8000/mcp`):
+- **`retrieval-mcp --local-only`**: exposes ONLY the 9 local-disk/watcher tools (`index_code`, `index_code_status`, `journal_index_dir`, `journal_index_status`, `download_paper_pdf`, `download_papers`, `import_public_code_repo`, `delete_code`, `delete_journal_docs`) over the same per-user singleton daemon (zero duplicate tool names when paired with remote `/mcp`; `DAEMON_PROTOCOL_SCHEMA_VERSION` 2 → 3). Opening a `--local-only` session automatically resumes any existing `auto_refresh` watcher for that working directory, `index_code` prints its canonical scope path, and `index_code_status(job_id=...)` also resolves `import-...` handles from `import_public_code_repo`.
+- **Direct local CLI subcommands** (routed through the lightweight shim to the singleton daemon so async jobs and watchers stay alive after the CLI exits): `retrieval-mcp index [PATH] [--incremental] [--no-gitignore] [--no-refresh] [--no-docs] [--exclude GLOB]... [--wait]`, `retrieval-mcp index-status [JOB_ID]`, `retrieval-mcp delete-code PATH`, `retrieval-mcp delete-docs PATH`, `retrieval-mcp download-pdf PAPER_ID [--save-path PATH] [--overwrite]`, `retrieval-mcp download PAPER_ID... [--save-dir DIR] [--artifacts pdf|markdown|both] [--overwrite]`, and `retrieval-mcp import-public PATH [--domain DOMAIN] [--source-id ID]`. Exit codes: `0` on tool reply (including informational replies such as "Job ... not found" or "Nothing to delete"), `1` on MCP `isError` / JSON-RPC error / transport failure / failed `--wait` job, `2` on CLI usage or preflight validation errors (invalid flags, invalid `--poll-interval`, >10 paper IDs on `download`, or `--local-only` combined with a subcommand), `130` on Ctrl-C (work already accepted by the daemon continues in the background).
+
+`0.5.16` (2026-12-03): `index_code` no longer drops source files that are not UTF-8. A file is read as UTF-8 first, then in the machine's ANSI code page (GBK files on Chinese Windows are read as GB18030), then cp1252; only binary (NUL), oversized or unreadable files are skipped, each with a warning naming the file. A `.m` file is Objective-C only when it matches GitHub Linguist's Objective-C rule, otherwise it is chunked with the MATLAB grammar and tagged `matlab`; MATLAB `function y = name(...)` chunks are labelled `name`. Re-run a full `index_code` on affected projects; unchanged chunks keep their stored vectors.
+
+`0.5.15` (2026-11-21): every gitignore check fails closed. When git cannot answer (timeout, corrupt index, any error other than "not a git repository"), the watcher no longer treats every touched path as allowed: the batch becomes a reconcile that reports the failure and is retried after the interval, and an explicit `index_code` reports the error. A directory event lists its files with `git ls-files` instead of sending every file under it to one `git check-ignore`, and `check-ignore` runs in batches of 2,000 paths. A line window that is all blank no longer becomes an empty chunk (the backend rejected the whole batch with HTTP 422). A burst of 128,000 ignored files in one project had grown the daemon to 77 GB.
+
+`0.5.14` (2026-11-15): automatic indexing (the filesystem watcher and auto-refresh) runs at most once per 5 minutes per scope; changes inside the interval go out as one batch, and explicit `index_code` calls are never throttled. The backend raises the floor of the policy's `min_check_interval_s` to 300 s.
+
+`0.5.13` (2026-11-13): `index_code` also indexes documentation files (`.md` `.mdx` `.markdown` `.rst` `.adoc` `.txt`) in the same walk. They go through the Journal document pipeline and are searched with `journal_search`; auto-refresh keeps them fresh too. `journal_index_dir` is deprecated and will be removed in the next release. No backend change.
+
+`0.5.12` (2026-11-09): after a code index changes files, the server checks the changed
+files for duplicated code in the background; the next `search_code`, `journal_search` or
+`index_code_status(job_id)` of that scope shows the summary once at the top (the server
+decides who gets it; the client stores nothing). Needs the matching backend.
+
+`0.5.11` (2026-11-09): the initialize instructions became a rule: the first search in a
+task must be a Retrieval MCP call (`search_code` keyword mode replaces grep), shell search
+tools come after it, with three named exceptions. Tools and schemas are unchanged.
+
+`0.5.10` (2026-11-04): fewer whole-scope reads. Hash baselines use the lean inventory
+(`lean=true`), an unchanged `journal_index_dir` returns before reporting, incremental
+`index_code` sends its removals, and `index_inventory(project=)` filters on the server.
+
+`0.5.9` (2026-11-04): opt-in sync of Claude Code / Codex conversations into Journal
+(`RETRIEVAL_JOURNAL_CONVERSATIONS`); deja and the zstd decoder are provisioned by the
+plugin itself. See "Claude Code / Codex conversations in Journal" below.
 
 `0.5.7` (2026-10-13): the incremental-index file identity is the plain SHA-256 of
 the file again. 0.5.6 had folded a hard-coded chunker generation into it, which
@@ -278,6 +307,35 @@ for every client. Existing version-pinned `uvx` configurations should pin
 }
 ```
 
+### Pairing remote Streamable HTTP `/mcp` with `--local-only` (zero duplicate tools)
+
+When your MCP client connects directly to the server's Streamable HTTP endpoint (26 remote tools at `http://10.100.100.88:18080/mcp` or `http://10.100.100.111:8000/mcp`), add `retrieval-mcp --local-only` as the companion local server for the remaining 9 local-disk tools (26 + 9 = 35 unique tools, zero overlap):
+
+```json
+{
+  "mcpServers": {
+    "retrieval-remote": {
+      "type": "http",
+      "url": "http://10.100.100.88:18080/mcp"
+    },
+    "retrieval-local": {
+      "command": "retrieval-mcp",
+      "args": ["--local-only"]
+    }
+  }
+}
+```
+
+(The `"type": "http"` key matches Claude Code's Streamable HTTP schema; other MCP clients may use `"streamable-http"` or omit `"type"`.) Opening a `--local-only` session resumes an existing `auto_refresh` watcher only when the session's working directory matches the indexed scope root (not a subdirectory).
+
+Or omit `retrieval-local` from MCP completely and run local indexing / downloads from any shell (note: without `retrieval-local`, `auto_refresh` watchers do not resume automatically after a daemon restart or reboot until you run `retrieval-mcp index <dir>` again):
+
+```bash
+retrieval-mcp index . --wait
+retrieval-mcp download arxiv-2606.12345 --artifacts both --save-dir ./papers
+retrieval-mcp delete-code /abs/path/to/repo
+```
+
 Existing `uvx` command configurations remain compatible. A once-installed
 `retrieval-mcp` avoids a package-runner wrapper per client and is the recommended
 singleton setup. `status` and `stop` are explicit local control commands;
@@ -309,6 +367,47 @@ Historical mixed-case Windows scopes are included through bounded catalog aliase
 supplies basename, directory, `**`, and exact-file matching semantics.
 Windows extended-length/device spellings (`\\?\`, `\\.\`) are rejected with guidance
 to use the equivalent ordinary drive or UNC path, preventing duplicate scope identities.
+
+## Claude Code / Codex conversations in Journal (opt-in)
+
+Set `RETRIEVAL_JOURNAL_CONVERSATIONS=1` and `journal_search` / `journal_index_dir` start a
+background sync of that scope's Claude Code and Codex conversations into Journal. Neither
+tool waits for it; the output gets one extra line, e.g.
+`Conversations: last sync 2 min ago — 3 segment(s) from 1 session(s) uploaded`.
+Search them with `journal_search(path_glob=".conversations/")`; hits show as
+`[doc/claude]` / `[doc/codex]`.
+
+Parsing, project attribution and secret redaction are done by the
+[deja-vu](https://github.com/vshulcz/deja-vu) CLI (MIT). Nothing needs installing: on the
+first sync the plugin downloads the pinned deja release for your platform (Windows,
+Linux, macOS; x64/arm64) from GitHub, refuses it unless its sha256 matches the hash
+pinned in the plugin (copied from the release's `checksums.txt`), and keeps it in the
+plugin state directory. Codex's `.jsonl.zst` rollouts are decompressed through a small
+`zstd` shim backed by the plugin's own `zstandard` dependency (a real `zstd` on `PATH`
+still takes precedence). A `deja` already on `PATH` is not used, so the JSON contract is
+always the pinned version's. The plugin only reads deja's `--json` output and keeps its
+own index under the plugin state directory, so your own deja index is untouched. The
+first run downloads deja and builds that index (about two to three minutes for a large
+history) while searches continue normally.
+
+| Var | Default | Notes |
+|-----|---------|-------|
+| `RETRIEVAL_JOURNAL_CONVERSATIONS` | unset (off) | `1` = main sessions only; `agents` = also spawned sub-agent sessions; unset or `0` = off. |
+| `RETRIEVAL_DEJA_BIN` | pinned download | Full path to a deja binary to use instead (offline machines). |
+
+What is stored: `user` and `assistant` text in full, each shell command as one
+`$ command` line (at most 200 characters), and `edit` / `wrote` as the file path only.
+File lists, tool output and compaction summaries are dropped. A session becomes docs
+titled `.conversations/<claude|codex>/<YYYY-MM-DD>_<session-id>/<NNN>.md`, cut into
+segments of roughly 8,000 characters at a user turn; a finished segment never changes,
+so a growing session re-uploads only its last segment. Secrets deja redacts are masked
+before upload, plus `pypi-` tokens, which deja 0.23.5 misses.
+
+Cost: each scope keeps a small state file in the plugin state directory. A sync with
+nothing new sends no HTTP request at all, runs at most once per 60 seconds per scope,
+and never calls inventory or stats endpoints. Deleting a transcript locally does not
+remove its already uploaded segments, and a recursive `journal_index_dir` leaves
+`.conversations/` alone.
 
 ## Config (env)
 
